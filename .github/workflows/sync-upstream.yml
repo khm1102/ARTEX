@@ -1,0 +1,63 @@
+name: Sync fork with upstream
+
+# Keeps this fork's main caught up with BaaRai/ARTEX without touching our own
+# commits: it merges upstream/main into main (never resets/rebases), so our
+# history is additive on top of upstream. If upstream touched the same lines
+# we did, the merge conflicts and this workflow stops and opens an issue
+# instead of forcing anything through.
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: github.repository != 'BaaRai/ARTEX'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Merge upstream/main
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/BaaRai/ARTEX.git 2>/dev/null || true
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "already up to date"
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git merge --no-edit upstream/main; then
+            git push origin main
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: File an issue if the merge conflicted
+        if: steps.merge.outputs.conflict == 'true'
+        run: |
+          existing=$(gh issue list --state open --label upstream-sync --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "open upstream-sync issue already exists (#$existing)"
+            exit 0
+          fi
+          gh issue create \
+            --title "Upstream sync conflict: manual merge needed" \
+            --label upstream-sync \
+            --body "The scheduled sync from [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) to \`main\` hit a conflict and stopped without changing anything. Merge upstream/main by hand: \`git fetch upstream main && git merge upstream/main\`, resolve, then push. Close this issue once that's done."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
