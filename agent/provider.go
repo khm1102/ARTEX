@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/claudecli"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
@@ -105,6 +106,10 @@ type Config struct {
 	// then not applied: the transport carries its own. The server's connection
 	// test sets it to dial through its model URL guard.
 	HTTPTransport http.RoundTripper
+	// ClaudeRunner starts the local `claude` CLI for FormatClaudeCLI profiles
+	// (server-injected: uid drop + allow-listed env). An interface holding a
+	// pointer keeps Config comparable. Ignored by every other format.
+	ClaudeRunner claudecli.Runner
 	// RedirectPolicy, when non-nil, vets each redirect that HTTP client follows.
 	// An interface rather than a func field keeps Config comparable.
 	RedirectPolicy interface {
@@ -157,6 +162,12 @@ const (
 const FormatOllama llm.Format = "ollama"
 const FormatBedrockGateway llm.Format = "bedrock-gateway"
 
+// FormatClaudeCLI marks a profile served by the local Claude Code CLI
+// (`claude -p`, subscription OAuth login). It has no URL, key or proxy; the
+// model is Model and the effort is ReasoningEffort. Phase 1 serves tool-less
+// calls only (see package claudecli).
+const FormatClaudeCLI llm.Format = "claude-cli"
+
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
 // empty BaseURL, the SDK would fall back to OpenAI's public endpoint.
@@ -187,7 +198,7 @@ func normalizeOllamaBaseURL(raw string) string {
 
 // NeedsAPIKey reports whether this provider format requires an API key to be
 // usable. Ollama (local server) is keyless; every cloud format needs one.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama }
+func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && c.Format != FormatClaudeCLI }
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
@@ -351,6 +362,13 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "llama3.2"
 		}
+	case "claude-cli":
+		c.Format = FormatClaudeCLI
+		// Subscription login lives in the CLI: no endpoint, key or proxy applies.
+		c.BaseURL, c.APIKey, c.Proxy = "", "", ""
+		if c.Model == "" {
+			c.Model = "claude-sonnet-5-5"
+		}
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
@@ -388,6 +406,8 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case FormatClaudeCLI:
+		return "claude-cli"
 	}
 	return "anthropic"
 }
@@ -414,6 +434,19 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
+	if c.Format == FormatClaudeCLI {
+		if c.ClaudeRunner == nil {
+			return nil, errors.New("claude-cli engine is not available: no CLI runner configured")
+		}
+		if !claudecli.ValidEffort(c.ReasoningEffort) {
+			return nil, fmt.Errorf("claude-cli: unsupported effort %q", c.ReasoningEffort)
+		}
+		return claudecli.New(claudecli.Options{
+			Runner: c.ClaudeRunner,
+			Model:  c.Model,
+			Effort: c.ReasoningEffort,
+		}), nil
+	}
 	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent)
 	if err != nil {
 		return nil, err
@@ -678,6 +711,9 @@ func logTestConnection(c Config, capt *llmrec.Capture) {
 			slog.Info("[llm-test] bedrock-gateway attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
 		}
 		return
+	}
+	if c.Format == FormatClaudeCLI {
+		return // no HTTP wire to report: the call went through the local CLI
 	}
 	if len(attempts) == 0 {
 		slog.Warn("[llm-test] no HTTP request was ever sent (config resolution or connection setup failed)",

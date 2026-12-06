@@ -1172,10 +1172,40 @@ export interface NotificationDelivery {
 }
 
 // ---- LLM config ----
+/** One row of the Claude Code `/model`-style picker (GET /llm/claude-cli/models). */
+export interface ClaudeCLIModel {
+  id: string;
+  alias: string;
+  label: string;
+  description: string;
+  efforts: string[];
+  default_effort: string;
+  recommended: boolean;
+}
+
+/** In-UI `claude auth login` progress (GET /llm/claude-cli/login). */
+export interface ClaudeCLILogin {
+  state: "idle" | "starting" | "awaiting_code" | "done" | "failed";
+  url?: string;
+  error?: string;
+}
+
+/** UI-safe subset of `claude auth status` (GET /llm/claude-cli/status). */
+export interface ClaudeCLIStatus {
+  installed: boolean;
+  logged_in: boolean;
+  auth_method?: string;
+  api_provider?: string;
+  subscription_type?: string;
+  plan_tier?: string;
+  login_expires_at?: string;
+  error?: string;
+}
+
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway" | "claude-cli";
   base_url?: string;
   proxy?: string;
   model: string;

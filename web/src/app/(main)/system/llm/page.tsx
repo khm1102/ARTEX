@@ -39,6 +39,8 @@ import { setVisibleInterval } from "@/lib/polling";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ClaudeLoginPanel } from "./_components/claude-login-panel";
+import { ClaudeModelPicker } from "./_components/claude-model-picker";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
 import {
@@ -102,7 +104,8 @@ function cooldownText(secs: number) {
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  // claude-cli authenticates through the CLI's own subscription login, not a stored key.
+  if (!p.api_key_hint && p.format !== "ollama" && p.format !== "claude-cli") {
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -346,7 +349,8 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
       profile?.format === "openai" ||
       profile?.format === "openai-responses" ||
       profile?.format === "ollama" ||
-      profile?.format === "bedrock-gateway"
+      profile?.format === "bedrock-gateway" ||
+      profile?.format === "claude-cli"
         ? profile.format
         : "anthropic",
     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
@@ -500,6 +504,8 @@ function ProfileSheet({
     }
   }
 
+  const isCLI = format === "claude-cli";
+
   async function save() {
     if (!name.trim() || !model.trim()) {
       toast.error(t("Please fill in a name and a model"));
@@ -517,9 +523,9 @@ function ProfileSheet({
         name: name.trim(),
         format,
         model: model.trim(),
-        base_url: baseUrl.trim(),
-        proxy: proxy.trim(),
-        api_key: apiKey,
+        base_url: isCLI ? "" : baseUrl.trim(),
+        proxy: isCLI ? "" : proxy.trim(),
+        api_key: isCLI ? "" : apiKey,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
@@ -527,12 +533,12 @@ function ProfileSheet({
         price_output_per_m: Math.max(0, Number(prices.output) || 0),
         price_cache_read_per_m: Math.max(0, Number(prices.cacheRead) || 0),
         price_cache_write_per_m: Math.max(0, Number(prices.cacheWrite) || 0),
-        thinking_type: toStore(thinkingType),
+        thinking_type: isCLI ? "" : toStore(thinkingType),
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
         pool_exclude: poolExclude,
         streaming,
-        max_tokens: Math.max(0, Number(maxTokens) || 0),
+        max_tokens: isCLI ? 0 : Math.max(0, Number(maxTokens) || 0),
         // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
         // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
@@ -631,6 +637,7 @@ function ProfileSheet({
                   <SelectItem value={OPENAI_COMPATIBLE_PRESET}>Custom OpenAI-compatible</SelectItem>
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
+                  <SelectItem value="claude-cli">{t("Claude Code (subscription login)")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -638,184 +645,199 @@ function ProfileSheet({
 
           <div className="grid gap-2">
             <Label htmlFor="p-model">{t("Model")}</Label>
-            <div className="flex gap-2">
-              <Input
-                id="p-model"
-                className="font-mono"
-                placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
-                value={model}
-                onChange={(e) => setField({ model: e.target.value })}
+            {isCLI ? (
+              <ClaudeModelPicker
+                model={model}
+                effort={effort}
+                onModelChange={(id) => setField({ model: id })}
+                onEffortChange={(e) => setField({ effort: e })}
               />
-              {/* modal: this Popover's content is portaled to <body>, outside the Sheet's scroll lock,
-                  so without modal the list renders but cannot scroll. modal lets it hold the topmost scroll lock itself. */}
-              <Popover open={modelsOpen} onOpenChange={(o) => dispatch({ type: "modelsOpenChanged", open: o })} modal>
-                <PopoverTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="shrink-0"
-                    disabled={loadingModels || format === "bedrock-gateway"}
-                    onClick={loadModels}
-                    title={t("Load available models from the API")}
-                  >
-                    {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
-                  </Button>
-                </PopoverTrigger>
-                {models.length > 0 && (
-                  <PopoverContent className="w-80 gap-0 p-0" align="end">
-                    <div className="border-b p-1">
-                      <Input
-                        autoFocus
-                        className="h-8 border-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
-                        placeholder={t("Search {count} models…", { count: models.length })}
-                        value={modelQuery}
-                        onChange={(e) => dispatch({ type: "modelQueryChanged", query: e.target.value })}
-                        spellCheck={false}
-                        aria-label={t("Search models")}
-                      />
-                    </div>
-                    <div className="max-h-64 overflow-y-auto overscroll-contain p-1">
-                      {filteredModels.length === 0 ? (
-                        <p className="px-2 py-6 text-center text-muted-foreground text-xs">
-                          {t("No model matches “{query}”", { query: modelQuery.trim() })}
-                        </p>
-                      ) : (
-                        filteredModels.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                            onClick={() => dispatch({ type: "modelPicked", model: m })}
-                          >
-                            {m}
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  </PopoverContent>
-                )}
-              </Popover>
-            </div>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-base-url">
-              {format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}
-            </Label>
-            <Input
-              id="p-base-url"
-              className="font-mono"
-              placeholder={basePlaceholder}
-              value={baseUrl}
-              onChange={(e) => setField({ baseUrl: e.target.value })}
-            />
-            {compatPreset && (
-              <p className="text-muted-foreground text-xs">
-                End the base URL at <code className="font-mono">/v1</code> — the provider appends{" "}
-                <code className="font-mono">/chat/completions</code> itself. A full endpoint URL is accepted and
-                trimmed. Left empty, this profile uses OpenAI&apos;s public endpoint rather than your own.
-              </p>
+            ) : (
+              <div className="flex gap-2">
+                <Input
+                  id="p-model"
+                  className="font-mono"
+                  placeholder={format === "ollama" ? "llama3.2" : "claude-opus-4-8"}
+                  value={model}
+                  onChange={(e) => setField({ model: e.target.value })}
+                />
+                {/* modal: this Popover's content is portaled to <body>, outside the Sheet's scroll lock,
+                    so without modal the list renders but cannot scroll. modal lets it hold the topmost scroll lock itself. */}
+                <Popover open={modelsOpen} onOpenChange={(o) => dispatch({ type: "modelsOpenChanged", open: o })} modal>
+                  <PopoverTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon"
+                      className="shrink-0"
+                      disabled={loadingModels || format === "bedrock-gateway"}
+                      onClick={loadModels}
+                      title={t("Load available models from the API")}
+                    >
+                      {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+                    </Button>
+                  </PopoverTrigger>
+                  {models.length > 0 && (
+                    <PopoverContent className="w-80 gap-0 p-0" align="end">
+                      <div className="border-b p-1">
+                        <Input
+                          autoFocus
+                          className="h-8 border-0 shadow-none focus-visible:ring-0 dark:bg-transparent"
+                          placeholder={t("Search {count} models…", { count: models.length })}
+                          value={modelQuery}
+                          onChange={(e) => dispatch({ type: "modelQueryChanged", query: e.target.value })}
+                          spellCheck={false}
+                          aria-label={t("Search models")}
+                        />
+                      </div>
+                      <div className="max-h-64 overflow-y-auto overscroll-contain p-1">
+                        {filteredModels.length === 0 ? (
+                          <p className="px-2 py-6 text-center text-muted-foreground text-xs">
+                            {t("No model matches “{query}”", { query: modelQuery.trim() })}
+                          </p>
+                        ) : (
+                          filteredModels.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+                              onClick={() => dispatch({ type: "modelPicked", model: m })}
+                            >
+                              {m}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </PopoverContent>
+                  )}
+                </Popover>
+              </div>
             )}
           </div>
 
-          {format === "bedrock-gateway" && (
-            <div className="grid gap-2">
-              <Label htmlFor="p-custom-headers">Custom gateway headers (optional)</Label>
-              <textarea
-                id="p-custom-headers"
-                className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
-                placeholder="X-Example-Route: demo"
-                value={customHeaders}
-                onChange={(e) => dispatch({ type: "customHeadersChanged", customHeaders: e.target.value })}
-                spellCheck={false}
-              />
-              <p className="text-muted-foreground text-xs">
-                One Name: Value per line. Values are encrypted and cannot be viewed after saving. Leave blank to keep
-                saved headers.
-              </p>
-              {profile?.custom_headers_set && (
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={clearCustomHeaders}
-                    onChange={(e) => dispatch({ type: "clearCustomHeadersChanged", clear: e.target.checked })}
+          {isCLI ? (
+            <ClaudeLoginPanel />
+          ) : (
+            <>
+              <div className="grid gap-2">
+                <Label htmlFor="p-base-url">
+                  {format === "bedrock-gateway" ? "Gateway base URL (required)" : t("Base URL (optional)")}
+                </Label>
+                <Input
+                  id="p-base-url"
+                  className="font-mono"
+                  placeholder={basePlaceholder}
+                  value={baseUrl}
+                  onChange={(e) => setField({ baseUrl: e.target.value })}
+                />
+                {compatPreset && (
+                  <p className="text-muted-foreground text-xs">
+                    End the base URL at <code className="font-mono">/v1</code> — the provider appends{" "}
+                    <code className="font-mono">/chat/completions</code> itself. A full endpoint URL is accepted and
+                    trimmed. Left empty, this profile uses OpenAI&apos;s public endpoint rather than your own.
+                  </p>
+                )}
+              </div>
+
+              {format === "bedrock-gateway" && (
+                <div className="grid gap-2">
+                  <Label htmlFor="p-custom-headers">Custom gateway headers (optional)</Label>
+                  <textarea
+                    id="p-custom-headers"
+                    className="min-h-20 w-full rounded-md border bg-background px-3 py-2 font-mono text-sm"
+                    placeholder="X-Example-Route: demo"
+                    value={customHeaders}
+                    onChange={(e) => dispatch({ type: "customHeadersChanged", customHeaders: e.target.value })}
+                    spellCheck={false}
                   />
-                  Clear saved custom headers
-                </label>
+                  <p className="text-muted-foreground text-xs">
+                    One Name: Value per line. Values are encrypted and cannot be viewed after saving. Leave blank to
+                    keep saved headers.
+                  </p>
+                  {profile?.custom_headers_set && (
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={clearCustomHeaders}
+                        onChange={(e) => dispatch({ type: "clearCustomHeadersChanged", clear: e.target.checked })}
+                      />
+                      Clear saved custom headers
+                    </label>
+                  )}
+                </div>
               )}
-            </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="p-proxy">{t("Proxy (optional)")}</Label>
+                <Input
+                  id="p-proxy"
+                  className="font-mono"
+                  placeholder="socks5://user:pass@127.0.0.1:1080 · http://127.0.0.1:8080"
+                  value={proxy}
+                  onChange={(e) => setField({ proxy: e.target.value })}
+                />
+                <p className="text-muted-foreground text-xs">
+                  {t(
+                    "Only outbound LLM requests go through this proxy; http/https/socks5 are supported, optionally with credentials (e.g. socks5://user:pass@host:port — URL-encode the password if it contains special characters). Leave empty for no proxy (direct connection).",
+                  )}
+                </p>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="p-session-header">{t("Custom session header (optional)")}</Label>
+                <Input
+                  id="p-session-header"
+                  className="font-mono"
+                  placeholder={t("e.g. x-session-id (empty = not sent)")}
+                  value={sessionHeaderKey}
+                  onChange={(e) => setField({ sessionHeaderKey: e.target.value })}
+                />
+                <p className="text-muted-foreground text-xs">
+                  {rich(
+                    t(
+                      "Once a header name is set, every request carries this HTTP header, with the value filled in automatically as the <b>current session's session id</b> (chat sessions like conv-12, workers like exp3-worker-i87). Meant for gateways that do prompt caching / sticky routing on a session-id header; stable across turns of one session, distinct across sessions. Leave empty to not send it.",
+                    ),
+                  )}
+                </p>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="p-user-agent">{t("Custom User-Agent (optional)")}</Label>
+                <Input
+                  id="p-user-agent"
+                  className="font-mono"
+                  placeholder={t("e.g. my-app/1.0 (empty = default UA)")}
+                  value={userAgent}
+                  onChange={(e) => setField({ userAgent: e.target.value })}
+                />
+                <p className="text-muted-foreground text-xs">
+                  {rich(
+                    t(
+                      "Overrides the <b>User-Agent</b> header on every outbound LLM request. Useful for gateways that route or allow-list by User-Agent. Leave empty to keep the default User-Agent unchanged.",
+                    ),
+                  )}
+                </p>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="p-api-key">{keyLabel}</Label>
+                <Input
+                  id="p-api-key"
+                  type="password"
+                  placeholder={keyPlaceholder}
+                  value={apiKey}
+                  onChange={(e) => setField({ apiKey: e.target.value })}
+                  // A masked field with no autocomplete hint looks like this site's
+                  // login password: password managers fill it and Save persists the
+                  // wrong secret over the stored key. new-password keeps them out.
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                />
+              </div>
+            </>
           )}
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-proxy">{t("Proxy (optional)")}</Label>
-            <Input
-              id="p-proxy"
-              className="font-mono"
-              placeholder="socks5://user:pass@127.0.0.1:1080 · http://127.0.0.1:8080"
-              value={proxy}
-              onChange={(e) => setField({ proxy: e.target.value })}
-            />
-            <p className="text-muted-foreground text-xs">
-              {t(
-                "Only outbound LLM requests go through this proxy; http/https/socks5 are supported, optionally with credentials (e.g. socks5://user:pass@host:port — URL-encode the password if it contains special characters). Leave empty for no proxy (direct connection).",
-              )}
-            </p>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-session-header">{t("Custom session header (optional)")}</Label>
-            <Input
-              id="p-session-header"
-              className="font-mono"
-              placeholder={t("e.g. x-session-id (empty = not sent)")}
-              value={sessionHeaderKey}
-              onChange={(e) => setField({ sessionHeaderKey: e.target.value })}
-            />
-            <p className="text-muted-foreground text-xs">
-              {rich(
-                t(
-                  "Once a header name is set, every request carries this HTTP header, with the value filled in automatically as the <b>current session's session id</b> (chat sessions like conv-12, workers like exp3-worker-i87). Meant for gateways that do prompt caching / sticky routing on a session-id header; stable across turns of one session, distinct across sessions. Leave empty to not send it.",
-                ),
-              )}
-            </p>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-user-agent">{t("Custom User-Agent (optional)")}</Label>
-            <Input
-              id="p-user-agent"
-              className="font-mono"
-              placeholder={t("e.g. my-app/1.0 (empty = default UA)")}
-              value={userAgent}
-              onChange={(e) => setField({ userAgent: e.target.value })}
-            />
-            <p className="text-muted-foreground text-xs">
-              {rich(
-                t(
-                  "Overrides the <b>User-Agent</b> header on every outbound LLM request. Useful for gateways that route or allow-list by User-Agent. Leave empty to keep the default User-Agent unchanged.",
-                ),
-              )}
-            </p>
-          </div>
-
-          <div className="grid gap-2">
-            <Label htmlFor="p-api-key">{keyLabel}</Label>
-            <Input
-              id="p-api-key"
-              type="password"
-              placeholder={keyPlaceholder}
-              value={apiKey}
-              onChange={(e) => setField({ apiKey: e.target.value })}
-              // A masked field with no autocomplete hint looks like this site's
-              // login password: password managers fill it and Save persists the
-              // wrong secret over the stored key. new-password keeps them out.
-              autoComplete="new-password"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-            />
-          </div>
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
@@ -923,100 +945,104 @@ function ProfileSheet({
             </div>
           </div>
 
-          <div className="grid gap-3 rounded-lg border p-3">
-            <div className="flex items-center justify-between gap-4">
-              <div className="grid gap-0.5">
-                <Label htmlFor="p-max-tokens" className="text-sm">
-                  {t("Output cap · max tokens")}
-                </Label>
-                <p className="text-muted-foreground text-xs">
-                  {t(
-                    'How many tokens a single reply may generate at most; sent with every request. 0 (default) = the field is not sent, leaving it to the server default. This is not the same thing as the "context window" above: that is the model\'s total capacity, used only locally to compute the compression threshold. Set it too low and a reasoning model gets truncated mid-thinking, unable to emit even a one-word answer.',
-                  )}
-                </p>
+          {!isCLI && (
+            <>
+              <div className="grid gap-3 rounded-lg border p-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="grid gap-0.5">
+                    <Label htmlFor="p-max-tokens" className="text-sm">
+                      {t("Output cap · max tokens")}
+                    </Label>
+                    <p className="text-muted-foreground text-xs">
+                      {t(
+                        'How many tokens a single reply may generate at most; sent with every request. 0 (default) = the field is not sent, leaving it to the server default. This is not the same thing as the "context window" above: that is the model\'s total capacity, used only locally to compute the compression threshold. Set it too low and a reasoning model gets truncated mid-thinking, unable to emit even a one-word answer.',
+                      )}
+                    </p>
+                  </div>
+                  <Input
+                    id="p-max-tokens"
+                    type="number"
+                    min={0}
+                    className="w-28 shrink-0"
+                    value={maxTokens}
+                    onChange={(e) => setField({ maxTokens: e.target.value })}
+                    placeholder="0"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t pt-3">
+                  <div className="grid gap-0.5">
+                    <Label className="text-sm">{t("Cap field name")}</Label>
+                    <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
+                  </div>
+                  <Select
+                    value={format === "openai" ? maxTokensField : NONE}
+                    onValueChange={(v) => setField({ maxTokensField: v })}
+                    disabled={format !== "openai"}
+                  >
+                    <SelectTrigger className="w-56 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {MAX_TOKENS_FIELDS.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
-              <Input
-                id="p-max-tokens"
-                type="number"
-                min={0}
-                className="w-28 shrink-0"
-                value={maxTokens}
-                onChange={(e) => setField({ maxTokens: e.target.value })}
-                placeholder="0"
-              />
-            </div>
-            <div className="flex items-center justify-between gap-4 border-t pt-3">
-              <div className="grid gap-0.5">
-                <Label className="text-sm">{t("Cap field name")}</Label>
-                <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
-              </div>
-              <Select
-                value={format === "openai" ? maxTokensField : NONE}
-                onValueChange={(v) => setField({ maxTokensField: v })}
-                disabled={format !== "openai"}
-              >
-                <SelectTrigger className="w-56 shrink-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {MAX_TOKENS_FIELDS.map((o) => (
-                    <SelectItem key={o.value} value={o.value}>
-                      {o.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
 
-          <div className="grid gap-3 rounded-lg border p-3">
-            <div className="flex items-center justify-between gap-4">
-              <div className="grid gap-0.5">
-                <Label className="text-sm">{t("Thinking switch · thinking.type")}</Label>
-                <p className="text-muted-foreground text-xs">
-                  {t(
-                    "Controls whether the thinking field is sent. Not sent = the field is omitted (compatible with models like MiniMax that lack support); Disabled = send disabled; Enabled = send enabled. Independent of the effort below.",
-                  )}
-                </p>
+              <div className="grid gap-3 rounded-lg border p-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="grid gap-0.5">
+                    <Label className="text-sm">{t("Thinking switch · thinking.type")}</Label>
+                    <p className="text-muted-foreground text-xs">
+                      {t(
+                        "Controls whether the thinking field is sent. Not sent = the field is omitted (compatible with models like MiniMax that lack support); Disabled = send disabled; Enabled = send enabled. Independent of the effort below.",
+                      )}
+                    </p>
+                  </div>
+                  <Select value={thinkingType} onValueChange={(v) => setField({ thinkingType: v })}>
+                    <SelectTrigger className="w-32 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {THINKING_TYPES.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t pt-3">
+                  <div className="grid gap-0.5">
+                    <Label className="text-sm">{t("Thinking effort · reasoning_effort")}</Label>
+                    <p className="text-muted-foreground text-xs">
+                      {t(
+                        "A separate effort knob (OpenAI reasoning_effort / Anthropic output_config.effort). Some APIs have no thinking field and activate thinking via effort alone, so it can be set on its own without sending the thinking switch.",
+                      )}
+                    </p>
+                  </div>
+                  <Select value={effort} onValueChange={(v) => setField({ effort: v })}>
+                    <SelectTrigger className="w-32 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {EFFORT_LEVELS.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
-              <Select value={thinkingType} onValueChange={(v) => setField({ thinkingType: v })}>
-                <SelectTrigger className="w-32 shrink-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {THINKING_TYPES.map((o) => (
-                    <SelectItem key={o.value} value={o.value}>
-                      {o.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex items-center justify-between gap-4 border-t pt-3">
-              <div className="grid gap-0.5">
-                <Label className="text-sm">{t("Thinking effort · reasoning_effort")}</Label>
-                <p className="text-muted-foreground text-xs">
-                  {t(
-                    "A separate effort knob (OpenAI reasoning_effort / Anthropic output_config.effort). Some APIs have no thinking field and activate thinking via effort alone, so it can be set on its own without sending the thinking switch.",
-                  )}
-                </p>
-              </div>
-              <Select value={effort} onValueChange={(v) => setField({ effort: v })}>
-                <SelectTrigger className="w-32 shrink-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {EFFORT_LEVELS.map((o) => (
-                    <SelectItem key={o.value} value={o.value}>
-                      {o.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
 
-          <ProfileRetryFields value={retry} onChange={(r) => setField({ retry: r })} />
+              <ProfileRetryFields value={retry} onChange={(r) => setField({ retry: r })} />
+            </>
+          )}
         </div>
 
         <div className="flex gap-2 border-t px-4 py-3">

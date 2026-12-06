@@ -92,6 +92,14 @@ ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa2
 ARG DALFOX_VERSION=v3.2.4
 ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb8bb7eca2
 ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
+# Claude Code CLI (@anthropic-ai/claude-code), used by the claude-cli LLM profile
+# format (claudecli package). The native binary ships in a per-architecture npm
+# package (glibc build, matching this bookworm image); the tarball is verified
+# against a SHA-256 written down here, like the tools above. The matching sha512
+# of each tarball equals the registry's dist.integrity for that version.
+ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CLAUDE_CODE_SHA256_AMD64=707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9
+ARG CLAUDE_CODE_SHA256_ARM64=1911387cdcd5fa7ee40caa97705884d17e82e9f4f9dd7d7c94daea83eafcd20c
 ARG SQLMAP_VERSION=1.9.9
 ARG SQLMAP_COMMIT=cceda39208b5aad478de2c3f731df4239d9881f6
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -137,6 +145,26 @@ RUN set -eux; \
     commit="$(git -C /opt/sqlmap rev-parse HEAD)"; \
     if [ "$commit" != "$SQLMAP_COMMIT" ]; then echo "sqlmap commit mismatch: want $SQLMAP_COMMIT got $commit" >&2; exit 1; fi; \
     rm -rf /opt/sqlmap/.git
+
+# Claude Code CLI binary. A separate RUN so a version bump does not invalidate the
+# recon-tool layer above.
+RUN set -eux; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) CC_ARCH=x64; want="$CLAUDE_CODE_SHA256_AMD64" ;; \
+      arm64) CC_ARCH=arm64; want="$CLAUDE_CODE_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    asset="claude-code-linux-${CC_ARCH}-${CLAUDE_CODE_VERSION}.tgz"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+      "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${CC_ARCH}/-/claude-code-linux-${CC_ARCH}-${CLAUDE_CODE_VERSION}.tgz" \
+      -o "/tmp/$asset"; \
+    [ -n "$want" ] || { echo "no pinned digest for $asset" >&2; exit 1; }; \
+    got="$(sha256sum "/tmp/$asset" | cut -d' ' -f1)"; \
+    if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
+    mkdir -p /tmp/cc; \
+    tar -xzf "/tmp/$asset" -C /tmp/cc package/claude; \
+    install -m 0755 /tmp/cc/package/claude /out/claude; \
+    rm -rf /tmp/cc "/tmp/$asset"
 
 # -------------------------------------------------------- nuclei templates ---
 # nuclei ships no templates in the binary: on first run it clones
@@ -228,6 +256,12 @@ RUN set -eux; \
     templates="$(nuclei -tl -silent -duc | wc -l)"; \
     echo "nuclei templates visible at build time: $templates"; \
     test "$templates" -gt 10000
+
+# The claude CLI came in with the tools above (COPY --from=tools /out/). It must run
+# as the unprivileged executor and must not self-update away from the pinned version
+# (the server sets DISABLE_AUTOUPDATER for it). Login state lives in the executor
+# home under the data volume (/app/data/exec-home), so it survives rebuilds.
+RUN claude --version
 
 # bbot recursive recon orchestrator (#117): blacklanternsecurity/bbot, AGPL-3.0
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to

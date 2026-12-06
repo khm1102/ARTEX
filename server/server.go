@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/archivestore"
+	"github.com/Autumn-27/artex/claudecli"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
@@ -57,10 +58,14 @@ type Server struct {
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
-	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
-	isolation     IsolationStatus
-	sandboxMode   string
-	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
+	execPriv        ExecPrivilege // identity agent processes run under; zero keeps the server's own
+	claudeRunOnce   sync.Once
+	claudeRun       *claudecli.ExecRunner  // lazily built by claudeRunner(); one stable pointer (Config is compared with ==)
+	claudeLogin     claudecli.LoginManager // in-UI `claude auth login`; Runner set lazily
+	claudeLoginOnce sync.Once
+	isolation       IsolationStatus
+	sandboxMode     string
+	sandboxClient   SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
 
@@ -477,6 +482,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.CustomHeaders = p.CustomHeaders
 	s.applyProfileRetry(&cfg, p)
+	s.injectClaudeRunner(&cfg)
 	// Ollama profiles run keyless (local server); the other formats need a key.
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
@@ -664,6 +670,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.CustomHeaders = p.CustomHeaders
 	s.applyProfileRetry(&cfg, p)
+	s.injectClaudeRunner(&cfg)
 	if cfg.APIKey == "" && cfg.NeedsAPIKey() {
 		return cfg, false
 	}
@@ -1088,6 +1095,13 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/llm/pool", perm.Authenticated, s.pgLLMPoolStatus)
 	s.handle(mux, "POST /api/llm/pool/reset", perm.Authenticated, s.pgLLMPoolReset)
 	s.handle(mux, "POST /api/llm/models", perm.Authenticated, s.pgListModels)
+	s.handle(mux, "GET /api/llm/claude-cli/models", perm.Authenticated, s.claudeCLIModels)
+	s.handle(mux, "GET /api/llm/claude-cli/status", perm.Authenticated, s.claudeCLIStatus)
+	s.handle(mux, "GET /api/llm/claude-cli/login", perm.Authenticated, s.claudeCLILoginInfo)
+	s.handle(mux, "POST /api/llm/claude-cli/login/start", perm.Authenticated, s.claudeCLILoginStart)
+	s.handle(mux, "POST /api/llm/claude-cli/login/code", perm.Authenticated, s.claudeCLILoginCode)
+	s.handle(mux, "POST /api/llm/claude-cli/login/cancel", perm.Authenticated, s.claudeCLILoginCancel)
+	s.handle(mux, "POST /api/llm/claude-cli/logout", perm.Authenticated, s.claudeCLILogout)
 
 	// interception rule management
 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)
@@ -1844,6 +1858,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// Retry params do [not] go into the connection test: the test has a 30s hard timeout, and stacking the configured retry counts/long intervals on top
 	// would only turn a perfectly usable endpoint into a "timeout failure". The test asks "does this endpoint work at all"; retry pacing
 	// is a runtime concern.
+	s.injectClaudeRunner(&cfg) // claude-cli: run the local CLI instead of an HTTP client
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})

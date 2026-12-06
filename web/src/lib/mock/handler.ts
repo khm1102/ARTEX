@@ -2373,6 +2373,40 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
   if (path === "/llm/profiles" && m === "POST") return { id: Number(b.id) || 3 };
   if (path === "/llm/profiles/active") return { ok: true };
+  if (path === "/llm/claude-cli/models" && m === "GET")
+    return {
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      models: [
+        {
+          id: "claude-sonnet-5-5",
+          alias: "sonnet",
+          label: "Sonnet 5.5",
+          description: "Balanced default for most calls",
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          default_effort: "",
+          recommended: true,
+        },
+        {
+          id: "claude-haiku-5-5",
+          alias: "haiku",
+          label: "Haiku 5.5",
+          description: "Smallest and fastest",
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          default_effort: "",
+          recommended: false,
+        },
+      ],
+    };
+  if (path === "/llm/claude-cli/login" || path.startsWith("/llm/claude-cli/login/")) return { state: "idle" };
+  if (path === "/llm/claude-cli/logout") return { ok: true };
+  if (path === "/llm/claude-cli/status" && m === "GET")
+    return {
+      installed: true,
+      logged_in: true,
+      auth_method: "claude.ai",
+      subscription_type: "max",
+      plan_tier: "max_5x",
+    };
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
   if (path === "/llm/pool/reset")
     return { ...D.llmPool, chain: D.llmPool.chain.map((c) => ({ ...c, state: "ok", fails: 0, cooldown_secs: 0 })) };

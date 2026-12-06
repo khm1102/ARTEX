@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/claudecli"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
@@ -2157,6 +2158,18 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.APIKey = body.APIKey
 	p.CustomHeaders = body.CustomHeaders
 	p.ClearCustomHeaders = body.ClearCustomHeaders
+	if p.Format == "claude-cli" {
+		// The subscription login lives in the local CLI: no endpoint, key,
+		// proxy or HTTP knobs apply, so never store any (db.SaveProfile also
+		// drops a key left over from a previous format).
+		p.BaseURL, p.Proxy, p.APIKey = "", "", ""
+		p.CustomHeaders, p.ClearCustomHeaders = "", true
+		p.SessionHeaderKey, p.UserAgent, p.MaxTokensField = "", "", ""
+		if !claudecli.ValidEffort(p.ReasoningEffort) {
+			writeErr(w, 400, "unsupported effort level for the Claude Code engine")
+			return
+		}
+	}
 	// The list returns the proxy masked: resolve it before comparing the
 	// credential route so an unchanged masked proxy keeps stored secrets while
 	// a newly supplied proxy triggers re-entry.
@@ -2171,7 +2184,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// A blank api_key keeps the stored key (db.SaveProfile). That key may only
 	// stay with the provider, endpoint and proxy it was saved for, whatever the
 	// format: a changed route needs the key entered again.
-	if p.ID != 0 {
+	if p.ID != 0 && p.Format != "claude-cli" {
 		stored, err := pg.ProfileByID(p.ID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -2250,9 +2263,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.UserAgent = ua
 	// The endpoint and proxy pass the connection test's guard; the run-time
 	// client enforces it again on every request (guardModelConfig).
-	if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
-		writeErr(w, 400, err.Error())
-		return
+	if p.Format != "claude-cli" { // no HTTP route to guard
+		if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	if p.Format == "bedrock-gateway" {
 		validate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
@@ -2865,6 +2880,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Provider) == "bedrock-gateway" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model ID manually; this gateway has no model-list endpoint"})
+		return
+	}
+	if strings.TrimSpace(req.Provider) == "claude-cli" {
+		// The CLI cannot list models; the picker uses GET /api/llm/claude-cli/models.
+		ids := make([]string, 0, 4)
+		for _, m := range claudecli.Models() {
+			ids = append(ids, m.ID)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "models": ids})
 		return
 	}
 	var storedProfile *db.LLMProfile
