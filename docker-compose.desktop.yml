@@ -39,8 +39,25 @@ services:
       - data:/app/data
       - keys:/app/keys
       - skills:/app/skills
+      # Task workspaces and egress audit must be the SAME storage the runner and
+      # the per-task worker containers see. Without these two mounts the server
+      # writes /app/data/tasks/<id>/<intent> into the `data` volume while the
+      # runner binds the host ./data/tasks, so the worker's /workspace/<intent>
+      # does not exist and every Bash call fails with "chdir ... no such file".
+      - tasks:/app/data/tasks
+      - egress-audit:/app/data/egress-audit
+
+  # The runner discovers the host path behind its own /app/data/tasks mount from
+  # the Docker API, so pointing it at the same named volumes is enough: worker
+  # containers then bind the volume's directory inside the Docker VM.
+  artex-runner:
+    volumes:
+      - tasks:/app/data/tasks
+      - egress-audit:/app/data/egress-audit
 
 volumes:
   data:
   keys:
   skills:
+  tasks:
+  egress-audit:

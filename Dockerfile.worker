@@ -10,12 +10,59 @@ ARG TARGETOS=linux
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
+# Security tools that Debian does not package. Every download is pinned by
+# SHA-256 (verified at build time, per architecture). Templates and the nikto
+# database are baked in because the sandbox has no route to GitHub at runtime.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
+ARG TARGETARCH
+ARG NUCLEI_VERSION=3.11.1
+ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
+ARG NUCLEI_SHA256_ARM64=8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07
+ARG NUCLEI_TEMPLATES_VERSION=10.5.4
+ARG NUCLEI_TEMPLATES_SHA256=403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2
+ARG JADX_VERSION=1.5.7
+ARG JADX_SHA256=1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+ARG FEROXBUSTER_VERSION=2.14.0
+ARG FEROXBUSTER_SHA256_AMD64=8eab53f2506d26d2a79a394c87e591a6469fd2e3dfc8af3b8c94e3f93f970a0c
+ARG FEROXBUSTER_SHA256_ARM64=8b3c30a2baf249963331ac1f9417e44eeadc00774b127e2452786a4f32a9a7ea
+ARG NIKTO_VERSION=2.6.1
+ARG NIKTO_SHA256=d1ca1acb05d81a5a6f374c0afdd76b33afa0089278631a20673c0210a71d992f
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl unzip; \
+    case "$TARGETARCH" in \
+      amd64) NUCLEI_ARCH=amd64; NUCLEI_SHA=$NUCLEI_SHA256_AMD64; FEROX_ASSET=x86_64-linux-feroxbuster.zip; FEROX_SHA=$FEROXBUSTER_SHA256_AMD64 ;; \
+      arm64) NUCLEI_ARCH=arm64; NUCLEI_SHA=$NUCLEI_SHA256_ARM64; FEROX_ASSET=aarch64-linux-feroxbuster.zip; FEROX_SHA=$FEROXBUSTER_SHA256_ARM64 ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    fetch() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
+    mkdir -p /dl /out/opt /out/usr/local/bin; cd /dl; \
+    fetch nuclei.zip "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${NUCLEI_ARCH}.zip" "$NUCLEI_SHA"; \
+    mkdir -p /out/opt/nuclei; unzip -q nuclei.zip nuclei -d /out/opt/nuclei; \
+    fetch templates.tgz "https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v${NUCLEI_TEMPLATES_VERSION}.tar.gz" "$NUCLEI_TEMPLATES_SHA256"; \
+    mkdir -p /out/opt/nuclei-templates; tar -xzf templates.tgz -C /out/opt/nuclei-templates --strip-components=1; \
+    fetch jadx.zip "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" "$JADX_SHA256"; \
+    mkdir -p /out/opt/jadx; unzip -q jadx.zip -d /out/opt/jadx; \
+    fetch ferox.zip "https://github.com/epi052/feroxbuster/releases/download/v${FEROXBUSTER_VERSION}/${FEROX_ASSET}" "$FEROX_SHA"; \
+    unzip -q ferox.zip feroxbuster -d /out/usr/local/bin; chmod 0755 /out/usr/local/bin/feroxbuster; \
+    fetch nikto.tgz "https://github.com/sullo/nikto/archive/refs/tags/${NIKTO_VERSION}.tar.gz" "$NIKTO_SHA256"; \
+    mkdir -p /out/opt/nikto; tar -xzf nikto.tgz -C /out/opt/nikto --strip-components=1; \
+    chmod -R a+rX /out/opt; chmod 0755 /out/opt/nuclei/nuclei /out/opt/jadx/bin/jadx
+
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps; \
+      nmap openssh-client perl python3 procps \
+      python3-pip python3-venv python3-requests python3-httpx python3-websockets \
+      python3-yaml python3-bs4 python3-lxml python3-jwt python3-cryptography \
+      python3-h2 python3-aiohttp python3-dnspython python3-brotli \
+      python3-impacket python3-pwntools \
+      sqlmap ffuf gobuster wfuzz dirb dirsearch hydra john sslscan testssl.sh wafw00f whatweb dnsrecon \
+      ncat socat whois wget openssl ripgrep xxd binutils file unzip p7zip-full unrar-free sqlite3 \
+      libimage-exiftool-perl binwalk gdb apktool default-jre-headless nodejs \
+      libxml-writer-perl libnet-ssleay-perl libjson-perl; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 10001 exec; \
     useradd -u 10001 -g 10001 -d /home/exec -m -s /bin/bash exec; \
@@ -26,9 +73,25 @@ RUN set -eux; \
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap
 
+COPY --from=tools /out/ /
+# Thin wrappers so the tools work on the read-only rootfs with no route to GitHub:
+# nuclei must not try to self-update and reads the baked-in templates; jadx is a
+# symlink; nikto is a perl script.
+RUN set -eux; \
+    printf '#!/bin/sh\nexec /opt/nuclei/nuclei -duc -ud /opt/nuclei-templates "$@"\n' > /usr/local/bin/nuclei; \
+    printf '#!/bin/sh\nexec perl /opt/nikto/program/nikto.pl "$@"\n' > /usr/local/bin/nikto; \
+    ln -s /opt/jadx/bin/jadx /usr/local/bin/jadx; \
+    chmod 0755 /usr/local/bin/nuclei /usr/local/bin/nikto
+
 USER 10001:10001
 WORKDIR /workspace
+# Debian's pip refuses system-wide installs (PEP 668) and the agent is not root, so
+# default pip to a per-user install under $HOME. The sandbox egress policy decides
+# whether PyPI is reachable; the common libraries above are baked in for when it is not.
 ENV HOME=/home/exec \
     LANG=C.UTF-8 \
-    TERM=xterm
+    TERM=xterm \
+    PIP_USER=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 CMD ["sleep", "infinity"]
