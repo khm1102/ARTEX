@@ -2842,5 +2842,11 @@
   "Sign-in finished; checking the login…": "Đăng nhập xong; đang kiểm tra…",
   "Starting sign-in…": "Đang bắt đầu đăng nhập…",
   "Submit": "Gửi",
-  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Các lệnh gọi chạy qua CLI Claude Code cục bộ trên máy chủ này và tiêu thụ hạn mức sử dụng của gói đăng ký. Mỗi lượt khởi động một tiến trình CLI mới; công cụ vẫn do chính ARTEX thực thi nên phê duyệt, bảo vệ và sandbox áp dụng như thường lệ."
+  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Các lệnh gọi chạy qua CLI Claude Code cục bộ trên máy chủ này và tiêu thụ hạn mức sử dụng của gói đăng ký. Mỗi lượt khởi động một tiến trình CLI mới; công cụ vẫn do chính ARTEX thực thi nên phê duyệt, bảo vệ và sandbox áp dụng như thường lệ.",
+  "Kimi Code (subscription login)": "Kimi Code (đăng nhập gói thuê bao)",
+  "Kimi subscription": "Gói Kimi",
+  "Open the sign-in page and approve access with your Kimi account. This page updates by itself.": "Mở trang đăng nhập và cho phép truy cập bằng tài khoản Kimi. Trang này tự cập nhật.",
+  "Code": "Mã",
+  "Waiting for approval…": "Đang chờ phê duyệt…",
+  "The sign-in is stored on this server and refreshed automatically. Requests identify themselves as the official kimi-cli client, because Kimi rejects other clients; using a subscription outside Kimi's own client may breach its terms.": "Thông tin đăng nhập được lưu trên máy chủ này và tự làm mới. Yêu cầu tự nhận là ứng dụng kimi-cli chính thức vì Kimi từ chối các ứng dụng khác; dùng gói ngoài ứng dụng của Kimi có thể vi phạm điều khoản."
 }

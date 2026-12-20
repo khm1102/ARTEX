@@ -41,6 +41,7 @@ import { cn } from "@/lib/utils";
 
 import { ClaudeLoginPanel } from "./_components/claude-login-panel";
 import { ClaudeModelPicker } from "./_components/claude-model-picker";
+import { KimiLoginPanel } from "./_components/kimi-login-panel";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { initialLLMPageState, llmPageReducer } from "./_state/llm-page.reducer";
 import {
@@ -104,8 +105,8 @@ function cooldownText(secs: number) {
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  // claude-cli authenticates through the CLI's own subscription login, not a stored key.
-  if (!p.api_key_hint && p.format !== "ollama" && p.format !== "claude-cli") {
+  // claude-cli and kimi-oauth authenticate through a subscription login, not a stored key.
+  if (!p.api_key_hint && p.format !== "ollama" && p.format !== "claude-cli" && p.format !== "kimi-oauth") {
     return {
       label: t("No Key configured"),
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -350,7 +351,8 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
       profile?.format === "openai-responses" ||
       profile?.format === "ollama" ||
       profile?.format === "bedrock-gateway" ||
-      profile?.format === "claude-cli"
+      profile?.format === "claude-cli" ||
+      profile?.format === "kimi-oauth"
         ? profile.format
         : "anthropic",
     // UI-only preset, never stored: re-derived from the saved base URL when a profile reopens.
@@ -505,6 +507,8 @@ function ProfileSheet({
   }
 
   const isCLI = format === "claude-cli";
+  // Subscription-login formats: fixed endpoint, no URL / key / proxy / HTTP knobs.
+  const isLogin = isCLI || format === "kimi-oauth";
 
   async function save() {
     if (!name.trim() || !model.trim()) {
@@ -523,9 +527,9 @@ function ProfileSheet({
         name: name.trim(),
         format,
         model: model.trim(),
-        base_url: isCLI ? "" : baseUrl.trim(),
-        proxy: isCLI ? "" : proxy.trim(),
-        api_key: isCLI ? "" : apiKey,
+        base_url: isLogin ? "" : baseUrl.trim(),
+        proxy: isLogin ? "" : proxy.trim(),
+        api_key: isLogin ? "" : apiKey,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
@@ -533,12 +537,12 @@ function ProfileSheet({
         price_output_per_m: Math.max(0, Number(prices.output) || 0),
         price_cache_read_per_m: Math.max(0, Number(prices.cacheRead) || 0),
         price_cache_write_per_m: Math.max(0, Number(prices.cacheWrite) || 0),
-        thinking_type: isCLI ? "" : toStore(thinkingType),
+        thinking_type: isLogin ? "" : toStore(thinkingType),
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
         pool_exclude: poolExclude,
         streaming,
-        max_tokens: isCLI ? 0 : Math.max(0, Number(maxTokens) || 0),
+        max_tokens: isLogin ? 0 : Math.max(0, Number(maxTokens) || 0),
         // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
         // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
@@ -638,6 +642,7 @@ function ProfileSheet({
                   <SelectItem value="ollama">{t("Ollama (local, no key needed)")}</SelectItem>
                   <SelectItem value="bedrock-gateway">Bedrock gateway</SelectItem>
                   <SelectItem value="claude-cli">{t("Claude Code (subscription login)")}</SelectItem>
+                  <SelectItem value="kimi-oauth">{t("Kimi Code (subscription login)")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -715,8 +720,12 @@ function ProfileSheet({
             )}
           </div>
 
-          {isCLI ? (
-            <ClaudeLoginPanel />
+          {isLogin ? (
+            isCLI ? (
+              <ClaudeLoginPanel />
+            ) : (
+              <KimiLoginPanel />
+            )
           ) : (
             <>
               <div className="grid gap-2">
@@ -945,7 +954,7 @@ function ProfileSheet({
             </div>
           </div>
 
-          {!isCLI && (
+          {!isLogin && (
             <>
               <div className="grid gap-3 rounded-lg border p-3">
                 <div className="flex items-center justify-between gap-4">

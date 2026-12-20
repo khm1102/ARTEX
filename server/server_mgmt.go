@@ -2158,6 +2158,13 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.APIKey = body.APIKey
 	p.CustomHeaders = body.CustomHeaders
 	p.ClearCustomHeaders = body.ClearCustomHeaders
+	if p.Format == "kimi-oauth" {
+		// Fixed Kimi Code endpoint; the sign-in is held server-side, so no URL,
+		// key, proxy or HTTP knob is stored.
+		p.BaseURL, p.Proxy, p.APIKey = "", "", ""
+		p.CustomHeaders, p.ClearCustomHeaders = "", true
+		p.SessionHeaderKey, p.UserAgent, p.MaxTokensField = "", "", ""
+	}
 	if p.Format == "claude-cli" {
 		// The subscription login lives in the local CLI: no endpoint, key,
 		// proxy or HTTP knobs apply, so never store any (db.SaveProfile also
@@ -2184,7 +2191,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// A blank api_key keeps the stored key (db.SaveProfile). That key may only
 	// stay with the provider, endpoint and proxy it was saved for, whatever the
 	// format: a changed route needs the key entered again.
-	if p.ID != 0 && p.Format != "claude-cli" {
+	if p.ID != 0 && p.Format != "claude-cli" && p.Format != "kimi-oauth" {
 		stored, err := pg.ProfileByID(p.ID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -2263,7 +2270,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p.UserAgent = ua
 	// The endpoint and proxy pass the connection test's guard; the run-time
 	// client enforces it again on every request (guardModelConfig).
-	if p.Format != "claude-cli" { // no HTTP route to guard
+	if p.Format != "claude-cli" && p.Format != "kimi-oauth" { // no user-supplied route to guard
 		if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -2887,6 +2894,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		ids := make([]string, 0, 4)
 		for _, m := range claudecli.Models() {
 			ids = append(ids, m.ID)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "models": ids})
+		return
+	}
+	if strings.TrimSpace(req.Provider) == "kimi-oauth" {
+		ids, err := s.kimiTokens().ListModels(r.Context())
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "models": ids})
 		return

@@ -28,9 +28,13 @@ func (s *Server) claudeRunner() *claudecli.ExecRunner {
 }
 
 // injectClaudeRunner gives claude-cli profiles their runner; other formats are untouched.
+// It also hands kimi-oauth profiles their sign-in store (see kimi_oauth.go).
 func (s *Server) injectClaudeRunner(cfg *agent.Config) {
 	if cfg.Format == agent.FormatClaudeCLI {
 		cfg.ClaudeRunner = s.claudeRunner()
+	}
+	if cfg.Format == agent.FormatKimiOAuth {
+		cfg.KimiTokens = s.kimiTokens()
 	}
 }
 

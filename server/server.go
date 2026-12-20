@@ -31,6 +31,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/kimioauth"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -63,6 +64,10 @@ type Server struct {
 	claudeRun       *claudecli.ExecRunner  // lazily built by claudeRunner(); one stable pointer (Config is compared with ==)
 	claudeLogin     claudecli.LoginManager // in-UI `claude auth login`; Runner set lazily
 	claudeLoginOnce sync.Once
+	dataDir         string // persistent data root; Kimi sign-in lives under it
+	kimiOnce        sync.Once
+	kimiStore       *kimioauth.Store // lazily opened by kimiTokens(); one stable pointer (Config is compared with ==)
+	kimiLogin       kimioauth.LoginManager
 	isolation       IsolationStatus
 	sandboxMode     string
 	sandboxClient   SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
@@ -226,6 +231,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		loginLimit: newLoginLimiter(time.Now), pwdLimit: newLoginLimiter(time.Now)}
 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
+	s.dataDir = dataDir
+	claudecli.SetCatalogFile(filepath.Join(dataDir, claudecli.CatalogFileName)) // optional model catalog overrides
 	for _, o := range opts {
 		o(s)
 	}
@@ -1102,6 +1109,11 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/llm/claude-cli/login/code", perm.Authenticated, s.claudeCLILoginCode)
 	s.handle(mux, "POST /api/llm/claude-cli/login/cancel", perm.Authenticated, s.claudeCLILoginCancel)
 	s.handle(mux, "POST /api/llm/claude-cli/logout", perm.Authenticated, s.claudeCLILogout)
+	s.handle(mux, "GET /api/llm/kimi-oauth/status", perm.Authenticated, s.kimiOAuthStatus)
+	s.handle(mux, "POST /api/llm/kimi-oauth/login/start", perm.Authenticated, s.kimiOAuthLoginStart)
+	s.handle(mux, "GET /api/llm/kimi-oauth/login", perm.Authenticated, s.kimiOAuthLoginInfo)
+	s.handle(mux, "POST /api/llm/kimi-oauth/login/cancel", perm.Authenticated, s.kimiOAuthLoginCancel)
+	s.handle(mux, "POST /api/llm/kimi-oauth/logout", perm.Authenticated, s.kimiOAuthLogout)
 
 	// interception rule management
 	s.handle(mux, "GET /api/intercept/rules", perm.Authenticated, s.interceptListRules)

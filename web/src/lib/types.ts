@@ -1202,10 +1202,25 @@ export interface ClaudeCLIStatus {
   error?: string;
 }
 
+/** Kimi Code OAuth sign-in progress (GET /llm/kimi-oauth/login). */
+export interface KimiOAuthLogin {
+  phase: "idle" | "pending" | "done" | "error";
+  verification_url?: string;
+  user_code?: string;
+  expires_at?: number;
+  error?: string;
+}
+
+/** Stored Kimi sign-in (GET /llm/kimi-oauth/status). */
+export interface KimiOAuthStatus {
+  signed_in: boolean;
+  expires_at?: number;
+}
+
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway" | "claude-cli";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "bedrock-gateway" | "claude-cli" | "kimi-oauth";
   base_url?: string;
   proxy?: string;
   model: string;

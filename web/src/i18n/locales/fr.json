@@ -2842,5 +2842,11 @@
   "Sign-in finished; checking the login…": "Connexion terminée ; vérification…",
   "Starting sign-in…": "Démarrage de la connexion…",
   "Submit": "Envoyer",
-  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Les appels passent par la CLI Claude Code locale de ce serveur et consomment la fenêtre d'usage de l'abonnement. Chaque tour démarre un nouveau processus CLI ; les outils restent exécutés par ARTEX, donc approbations, garde-fous et bac à sable s'appliquent comme d'habitude."
+  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Les appels passent par la CLI Claude Code locale de ce serveur et consomment la fenêtre d'usage de l'abonnement. Chaque tour démarre un nouveau processus CLI ; les outils restent exécutés par ARTEX, donc approbations, garde-fous et bac à sable s'appliquent comme d'habitude.",
+  "Kimi Code (subscription login)": "Kimi Code (connexion par abonnement)",
+  "Kimi subscription": "Abonnement Kimi",
+  "Open the sign-in page and approve access with your Kimi account. This page updates by itself.": "Ouvrez la page de connexion et autorisez l'accès avec votre compte Kimi. Cette page se met à jour seule.",
+  "Code": "Code",
+  "Waiting for approval…": "En attente d'approbation…",
+  "The sign-in is stored on this server and refreshed automatically. Requests identify themselves as the official kimi-cli client, because Kimi rejects other clients; using a subscription outside Kimi's own client may breach its terms.": "La connexion est stockée sur ce serveur et renouvelée automatiquement. Les requêtes s'identifient comme le client officiel kimi-cli, car Kimi refuse les autres clients ; utiliser un abonnement hors du client de Kimi peut enfreindre ses conditions."
 }

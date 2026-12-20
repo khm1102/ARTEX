@@ -64,6 +64,8 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  KimiOAuthLogin,
+  KimiOAuthStatus,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -1290,6 +1292,11 @@ export const api = {
   claudeCLILoginCode: (code: string) => post<ClaudeCLILogin>("/llm/claude-cli/login/code", { code }),
   claudeCLILoginCancel: () => post<ClaudeCLILogin>("/llm/claude-cli/login/cancel", {}),
   claudeCLILogout: () => post<{ ok: boolean }>("/llm/claude-cli/logout", {}),
+  kimiOAuthStatus: () => get<KimiOAuthStatus>("/llm/kimi-oauth/status"),
+  kimiOAuthLogin: () => get<KimiOAuthLogin>("/llm/kimi-oauth/login"),
+  kimiOAuthLoginStart: () => post<KimiOAuthLogin>("/llm/kimi-oauth/login/start", {}),
+  kimiOAuthLoginCancel: () => post<KimiOAuthLogin>("/llm/kimi-oauth/login/cancel", {}),
+  kimiOAuthLogout: () => post<{ ok: boolean }>("/llm/kimi-oauth/logout", {}),
   // Clear the breaker so the next call retries this profile immediately; no id = clear all.
   resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
   // Global retry policy (count + interval for each of the five layers). All zeros = built-in defaults everywhere.

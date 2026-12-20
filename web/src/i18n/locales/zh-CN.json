@@ -2842,5 +2842,11 @@
   "Sign-in finished; checking the login…": "登录已完成，正在检查登录状态…",
   "Starting sign-in…": "正在开始登录…",
   "Submit": "提交",
-  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "调用通过此服务器上的本地 Claude Code CLI 运行，并消耗订阅的使用额度窗口。每一轮都会启动新的 CLI 进程；工具仍由 ARTEX 自己执行，因此审批、防护和沙箱照常生效。"
+  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "调用通过此服务器上的本地 Claude Code CLI 运行，并消耗订阅的使用额度窗口。每一轮都会启动新的 CLI 进程；工具仍由 ARTEX 自己执行，因此审批、防护和沙箱照常生效。",
+  "Kimi Code (subscription login)": "Kimi Code(订阅登录)",
+  "Kimi subscription": "Kimi 订阅",
+  "Open the sign-in page and approve access with your Kimi account. This page updates by itself.": "打开登录页面并用 Kimi 账号批准访问。此页面会自动更新。",
+  "Code": "代码",
+  "Waiting for approval…": "等待批准…",
+  "The sign-in is stored on this server and refreshed automatically. Requests identify themselves as the official kimi-cli client, because Kimi rejects other clients; using a subscription outside Kimi's own client may breach its terms.": "登录信息保存在此服务器上并自动刷新。由于 Kimi 会拒绝其他客户端,请求会标识为官方 kimi-cli 客户端;在 Kimi 自有客户端之外使用订阅可能违反其条款。"
 }

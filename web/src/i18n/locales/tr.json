@@ -2842,5 +2842,11 @@
   "Sign-in finished; checking the login…": "Giriş tamamlandı; doğrulanıyor…",
   "Starting sign-in…": "Giriş başlatılıyor…",
   "Submit": "Gönder",
-  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Çağrılar bu sunucudaki yerel Claude Code CLI üzerinden çalışır ve aboneliğin kullanım penceresinden tüketir. Her tur yeni bir CLI süreci başlatır; araçları yine ARTEX çalıştırır, bu yüzden onaylar, korumalar ve sandbox her zamanki gibi geçerlidir."
+  "Calls run through the local Claude Code CLI on this server and draw on the subscription's usage window. Each turn starts a fresh CLI process; tools are still run by ARTEX itself, so approvals, guards and the sandbox apply as usual.": "Çağrılar bu sunucudaki yerel Claude Code CLI üzerinden çalışır ve aboneliğin kullanım penceresinden tüketir. Her tur yeni bir CLI süreci başlatır; araçları yine ARTEX çalıştırır, bu yüzden onaylar, korumalar ve sandbox her zamanki gibi geçerlidir.",
+  "Kimi Code (subscription login)": "Kimi Code (abonelik girişi)",
+  "Kimi subscription": "Kimi aboneliği",
+  "Open the sign-in page and approve access with your Kimi account. This page updates by itself.": "Giriş sayfasını açın ve Kimi hesabınızla erişimi onaylayın. Bu sayfa kendiliğinden güncellenir.",
+  "Code": "Kod",
+  "Waiting for approval…": "Onay bekleniyor…",
+  "The sign-in is stored on this server and refreshed automatically. Requests identify themselves as the official kimi-cli client, because Kimi rejects other clients; using a subscription outside Kimi's own client may breach its terms.": "Oturum bilgisi bu sunucuda saklanır ve otomatik yenilenir. Kimi diğer istemcileri reddettiği için istekler resmi kimi-cli istemcisi olarak tanımlanır; aboneliği Kimi'nin kendi istemcisi dışında kullanmak şartlarını ihlal edebilir."
 }

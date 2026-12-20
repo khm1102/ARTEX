@@ -22,8 +22,9 @@ type ModelOption struct {
 // EffortLevels are the documented `claude --effort` values.
 var EffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
-// Models returns a fresh copy of the catalog.
-func Models() []ModelOption {
+// builtinModels is the catalog compiled into ARTEX; Models() layers the
+// operator's catalog file over it.
+func builtinModels() []ModelOption {
 	mk := func(id, alias, label, desc string, rec bool) ModelOption {
 		return ModelOption{
 			ID: id, Alias: alias, Label: label, Description: desc,
@@ -34,6 +35,10 @@ func Models() []ModelOption {
 		mk("claude-sonnet-5-5", "sonnet", "Sonnet 5.5", "Balanced default for most calls", true),
 		mk("claude-opus-5-5", "opus", "Opus 5.5", "Opus family", false),
 		mk("claude-fable-5-2", "fable", "Fable 5.2", "Fable family", false),
+		// Fable 5.2 for accounts verified through a program such as the Cyber
+		// Verification Program. Offered to every account; the CLI rejects it
+		// with unrecognized_model / an access error when the login lacks access.
+		mk("claude-mythos-5-2", "mythos", "Mythos 5.2", "Fable 5.2 for verified accounts (Cyber Verification Program)", false),
 		mk("claude-haiku-5-5", "haiku", "Haiku 5.5", "Smallest and fastest; cheapest on the usage window", false),
 	}
 }

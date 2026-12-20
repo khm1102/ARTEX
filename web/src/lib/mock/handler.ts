@@ -2399,6 +2399,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   if (path === "/llm/claude-cli/login" || path.startsWith("/llm/claude-cli/login/")) return { state: "idle" };
   if (path === "/llm/claude-cli/logout") return { ok: true };
+  if (path === "/llm/kimi-oauth/status") return { signed_in: true };
+  if (path === "/llm/kimi-oauth/login" || path.startsWith("/llm/kimi-oauth/login/")) return { phase: "idle" };
+  if (path === "/llm/kimi-oauth/logout") return { ok: true };
   if (path === "/llm/claude-cli/status" && m === "GET")
     return {
       installed: true,

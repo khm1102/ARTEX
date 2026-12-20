@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/claudecli"
+	"github.com/Autumn-27/artex/kimioauth"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
@@ -110,6 +111,10 @@ type Config struct {
 	// (server-injected: uid drop + allow-listed env). An interface holding a
 	// pointer keeps Config comparable. Ignored by every other format.
 	ClaudeRunner claudecli.Runner
+	// KimiTokens holds the Kimi Code subscription sign-in for FormatKimiOAuth
+	// profiles (server-injected). A pointer keeps Config comparable. Ignored by
+	// every other format.
+	KimiTokens *kimioauth.Store
 	// RedirectPolicy, when non-nil, vets each redirect that HTTP client follows.
 	// An interface rather than a func field keeps Config comparable.
 	RedirectPolicy interface {
@@ -168,6 +173,15 @@ const FormatBedrockGateway llm.Format = "bedrock-gateway"
 // calls only (see package claudecli).
 const FormatClaudeCLI llm.Format = "claude-cli"
 
+// FormatKimiOAuth marks a profile served by the Kimi Code API with the
+// subscription's OAuth sign-in (see package kimioauth). The endpoint is fixed;
+// no URL, key or proxy-held secret applies.
+const FormatKimiOAuth llm.Format = "kimi-oauth"
+
+// kimiPlaceholderKey fills the SDK's key slot; kimioauth.Transport replaces the
+// Authorization header with the real access token on every request.
+const kimiPlaceholderKey = "kimi-oauth"
+
 // DefaultOllamaBaseURL is the base of Ollama's OpenAI-compatible endpoint the
 // provider appends /chat/completions to. Must never end up empty: with an
 // empty BaseURL, the SDK would fall back to OpenAI's public endpoint.
@@ -198,7 +212,9 @@ func normalizeOllamaBaseURL(raw string) string {
 
 // NeedsAPIKey reports whether this provider format requires an API key to be
 // usable. Ollama (local server) is keyless; every cloud format needs one.
-func (c Config) NeedsAPIKey() bool { return c.Format != FormatOllama && c.Format != FormatClaudeCLI }
+func (c Config) NeedsAPIKey() bool {
+	return c.Format != FormatOllama && c.Format != FormatClaudeCLI && c.Format != FormatKimiOAuth
+}
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
@@ -369,6 +385,13 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		if c.Model == "" {
 			c.Model = "claude-sonnet-5-5"
 		}
+	case "kimi-oauth":
+		c.Format = FormatKimiOAuth
+		// Fixed endpoint, sign-in held by the server: nothing else applies.
+		c.BaseURL, c.APIKey = kimioauth.BaseURL, ""
+		if c.Model == "" {
+			c.Model = "kimi-for-coding"
+		}
 	case "bedrock-gateway":
 		c.Format = FormatBedrockGateway
 		// No public-provider defaults: an absent URL, model or token fails closed.
@@ -408,6 +431,8 @@ func (c Config) Provider() string {
 		return "bedrock-gateway"
 	case FormatClaudeCLI:
 		return "claude-cli"
+	case FormatKimiOAuth:
+		return "kimi-oauth"
 	}
 	return "anthropic"
 }
@@ -481,6 +506,19 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			apiKey = ollamaPlaceholderKey
 		}
+	}
+	if wireFormat == FormatKimiOAuth {
+		if c.KimiTokens == nil {
+			return nil, errors.New("kimi-oauth engine is not available: no sign-in store configured")
+		}
+		// OpenAI Chat Completions on the wire, against the one Kimi Code
+		// endpoint, whatever a stored profile says.
+		wireFormat = llm.FormatOpenAI
+		baseURL = kimioauth.BaseURL
+		apiKey = kimiPlaceholderKey
+		qt := client.Transport.(quotaAwareTransport)
+		qt.base = &kimioauth.Transport{Base: qt.base, Store: c.KimiTokens}
+		client.Transport = qt
 	}
 	if wireFormat == FormatBedrockGateway {
 		headers, err := validateBedrockGateway(baseURL, apiKey, c.Model, c.CustomHeaders)
