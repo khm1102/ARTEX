@@ -26,6 +26,10 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 	if SandboxRequired() || !hasShellTool(opts.Tools) {
 		opts.DisableBackgroundTasks = true
 	}
+	opts.Hooks = cutCallHooks{inner: wrapHookRefusalTracking(opts.Hooks)}
+	if opts.Provider != nil {
+		opts.Provider = cutCallProvider{inner: opts.Provider}
+	}
 	return agentcore.NewSession(opts)
 }
 

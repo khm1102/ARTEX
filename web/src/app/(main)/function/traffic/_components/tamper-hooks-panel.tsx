@@ -231,13 +231,6 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
     }
   };
 
-  const openDryRunForHook = (hook: TamperHook) => {
-    dispatch({
-      type: "dryRunOpened",
-      target: { label: `${hook.name} (v${hook.version}, ${hook.phase})`, hookId: hook.id },
-    });
-  };
-
   const openDryRunForDraft = () => {
     if (!editor) return;
     dispatch({
@@ -377,7 +370,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
               <TableHead className="w-24">{t("Version")}</TableHead>
               <TableHead className="w-24">{t("Enabled")}</TableHead>
               <TableHead className="w-44">{t("Last error")}</TableHead>
-              <TableHead className="w-48 text-right">{t("Actions")}</TableHead>
+              <TableHead className="w-48 text-end">{t("Actions")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -446,14 +439,19 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       </Badge>
                     )}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-end">
                     <div className="flex items-center justify-end gap-1">
                       <Button
                         variant="ghost"
                         size="icon-xs"
                         title={t("Dry-run")}
                         aria-label={t("Dry-run")}
-                        onClick={() => openDryRunForHook(hook)}
+                        onClick={() =>
+                          dispatch({
+                            type: "dryRunOpened",
+                            target: { label: `${hook.name} (v${hook.version}, ${hook.phase})`, hookId: hook.id },
+                          })
+                        }
                       >
                         <PlayIcon className="size-3.5" />
                       </Button>

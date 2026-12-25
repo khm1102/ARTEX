@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -103,7 +104,7 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
 	body += untrustedContentTail(body)
 	if isOrchestrationChatAgent(agentKey) {
-		return body
+		return body + delegatedModeRule
 	}
 	return body + chatWorkDirSpec(workDir) + noiseProfileBlock()
 }
@@ -118,15 +119,21 @@ func chatBaseTools(agentKey, workDir string) []actool.CoreTool {
 	return defaultTools(workDir) // file tools confined to sessionWorkDir (filetools.go)
 }
 
-// assembleChatTools builds the final tool list for a chat agent run.
-func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string) ([]actool.CoreTool, DeferredInfo, func()) {
+// assembleChatTools builds the final tool list for a chat agent run. noSandbox
+// withholds Bash and WebFetch, which cannot run without a task sandbox.
+func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string, noSandbox bool) ([]actool.CoreTool, DeferredInfo, func()) {
 	base := chatBaseTools(agentKey, workDir)
+	if noSandbox {
+		base = slices.DeleteFunc(base, func(t actool.CoreTool) bool { return t.Name() == "Bash" })
+	}
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
-	if !isOrchestrationChatAgent(agentKey) {
+	if !isOrchestrationChatAgent(agentKey) && agentKey != "reporter" && !noSandbox {
 		tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
 	}
 	return tools, def, cleanup
 }
+
+const chatNoSandboxNote = "\n**Command execution unavailable**: ARTEX_SANDBOX=required and this standalone conversation has no sandbox, so Bash, WebFetch and custom command, script and HTTP tools are not offered here. Do not attempt shell commands or network requests; if the work needs them, tell the operator to run it as a task."
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
 // DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
@@ -171,9 +178,9 @@ func sessionDirInside(workDir, sessionWorkDir string) bool {
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
-	// gate the global web-search opts by this agent's own flag.
+	// gate the global web-search opts by this agent's own flag (reporter is always read-only).
 	ws := c.webSearch
-	if !webSearch {
+	if !webSearch || agentKey == "reporter" {
 		ws.Enabled = false
 	}
 
@@ -209,15 +216,19 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// agents (auto) receive only the orchestration/domain tools wired by
 	// AugmentTools / ToolResolve.
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
-	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert)
+	noSandbox := SandboxContextMissing(ctx)
+	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert, noSandbox)
 	defer cleanup()
 
 	var bashEnv []string
 	if !isOrchestrationChatAgent(agentKey) {
-		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
+		bashEnv = proxyEnvForTaskID(c.proxyAddr, c.proxyCACert, recordingProxyTaskID(ctx, nil)) // Bash subcommands go through the proxy + trust the CA by default
 	}
 
 	systemPrompt := chatSystem(agentKey, c.workDir, sessionWorkDir)
+	if !isOrchestrationChatAgent(agentKey) && noSandbox {
+		systemPrompt += chatNoSandboxNote
+	}
 	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.HasPrefix(info.TaskID, "retest-") {
 		systemPrompt += "\n**Sandbox paths**: Bash runs in /workspace, which is the same directory as the file-tool working directory above. Prefer relative paths when sharing files between Bash and file tools; their absolute path prefixes differ."
 	}
@@ -230,24 +241,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
-		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       ws.Enabled,
-		WebSearchBackend:      ws.Backend,
-		BraveSearchAPIKey:     ws.BraveKey,
-		TavilySearchAPIKey:    ws.TavilyKey,
-		KeenableSearchAPIKey:  ws.KeenableKey,
-		KeenableSearchTitle:   KeenableSearchTitle,
-		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekSearchModel:   ws.DeepSeekModel,
-		WebSearchProxy:        ws.Proxy,
-		BashEnv:               bashEnv,
-		WorkingDir:            sessionWorkDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
+		BashEnv:         bashEnv,
+		WorkingDir:      sessionWorkDir,
+		MaxTurns:        maxTurns,
+		MaxDuration:     maxDuration,
+		Compaction:      compactionConfig(c.window),
+		Todos:           actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir, or to the
 		// session's spill directory (spill.go).
 		// the truncation cap uses the SDK default (30000 chars of tool.Capture).
@@ -262,6 +261,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
+	ws.applyTo(&opts)
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
 	}

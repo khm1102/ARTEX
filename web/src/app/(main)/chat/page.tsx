@@ -24,6 +24,7 @@ import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
+import { ScrollToBottomButton, useStickyBottomScroll } from "@/components/scroll-to-bottom-button";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
@@ -52,6 +53,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { useQueryState } from "@/hooks/use-query-state";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { intlLocale, t } from "@/i18n";
@@ -65,7 +67,12 @@ import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-import { chatPageReducer, conversationIsPinned, initChatPageState } from "./_state/chat-page.reducer";
+import {
+  type ComposerDraft,
+  chatPageReducer,
+  conversationIsPinned,
+  initChatPageState,
+} from "./_state/chat-page.reducer";
 import { chatViewReducer, initChatViewState } from "./_state/chat-view.reducer";
 import { draftChatReducer, initialDraftChatState } from "./_state/draft-chat.reducer";
 
@@ -184,7 +191,7 @@ function Composer({
               {onRemoveAttachment && (
                 <button
                   type="button"
-                  className="ml-0.5 text-muted-foreground hover:text-foreground"
+                  className="ms-0.5 text-muted-foreground hover:text-foreground"
                   onClick={() => onRemoveAttachment(a.path)}
                   title={t("Remove")}
                 >
@@ -195,8 +202,8 @@ function Composer({
           ))}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        {leftSlot ? <div className="w-full sm:w-auto">{leftSlot}</div> : null}
+      <div className="flex flex-wrap items-start gap-2">
+        {leftSlot ? <div className="mt-1 w-full sm:w-auto">{leftSlot}</div> : null}
         {onPickFiles && (
           <>
             <input
@@ -213,6 +220,7 @@ function Composer({
               }}
             />
             <Button
+              className="mt-1"
               size="icon"
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
@@ -233,18 +241,32 @@ function Composer({
           onKeyDown={onKeyDown}
         />
         {running && allowBtw && isBtwCommand(value) && (
-          <Button size="icon" onClick={onSend} aria-label={t("Send side question")} title={t("Send side question")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            onClick={onSend}
+            aria-label={t("Send side question")}
+            title={t("Send side question")}
+          >
             <ArrowUpIcon />
           </Button>
         )}
         {running ? (
           // while a run is in flight the send button becomes a stop button —
           // aborts just this session (the trigger queue keeps going).
-          <Button size="icon" variant="destructive" onClick={onStop} disabled={stopDisabled} title={t("Stop this run")}>
+          <Button
+            className="mt-1"
+            size="icon"
+            variant="destructive"
+            onClick={onStop}
+            disabled={stopDisabled}
+            title={t("Stop this run")}
+          >
             <Square className="size-3.5 fill-current" />
           </Button>
         ) : (
           <Button
+            className="mt-1"
             size="icon"
             onClick={onSend}
             disabled={disabled || (!value.trim() && atts.length === 0)}
@@ -310,7 +332,7 @@ function LLMProfileRow({
               setOpen(false);
             }}
             className={cn(
-              "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
+              "flex w-full flex-col rounded px-2 py-1.5 text-start hover:bg-accent",
               selected == null && "bg-accent",
             )}
           >
@@ -332,7 +354,7 @@ function LLMProfileRow({
                 setOpen(false);
               }}
               className={cn(
-                "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
+                "flex w-full flex-col rounded px-2 py-1.5 text-start hover:bg-accent",
                 selected === Number(p.id) && "bg-accent",
               )}
             >
@@ -362,7 +384,7 @@ function DraftChat({
   agents: Agent[];
   profiles: LLMProfile[];
   defaultAgentKey?: string | null;
-  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
+  onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }, select?: boolean) => void;
 }) {
   const [state, dispatch] = React.useReducer(draftChatReducer, null, () => ({
     ...initialDraftChatState,
@@ -372,6 +394,14 @@ function DraftChat({
   const sending = state.requests.send.pending;
   const uploading = state.requests.upload.pending;
   const prevDefaultAgentKey = React.useRef<string | null>(defaultAgentKey);
+  // False once the user has left this draft while a request was still pending.
+  const mounted = React.useRef(true);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Default to the active agent filter (falling back to Auto) on load and
   // whenever the sidebar agent filter changes.
@@ -387,13 +417,16 @@ function DraftChat({
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
     dispatch({ type: "request/started", key: "send" });
+    let created: Conversation | undefined;
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      await api.sendConversationMessage(c.id, msg);
-      onStarted(c);
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      await api.sendConversationMessage(created.id, msg);
+      onStarted(created);
     } catch (e) {
       toast.error(t("Send failed: {error}", { error: (e as Error).message }));
       dispatch({ type: "request/finished", key: "send" });
+      // The conversation already exists: keep the text in it, and open it unless the user has moved on.
+      if (created) onStarted(created, { input: msg }, mounted.current);
     }
   }
 
@@ -405,13 +438,15 @@ function DraftChat({
   async function pickFiles(files: File[]) {
     if (files.length === 0 || !agentKey || uploading || sending) return;
     dispatch({ type: "request/started", key: "upload" });
+    let created: Conversation | undefined;
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
-      const r = await api.chatUpload("session", `conv-${c.id}`, files);
-      onStarted(c, { input, attachments: r.attachments });
+      created = await api.createConversation(agentKey, "", llmProfileId);
+      const r = await api.chatUpload("session", `conv-${created.id}`, files);
+      onStarted(created, { input, attachments: r.attachments });
     } catch (e) {
       toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
       dispatch({ type: "request/finished", key: "upload" });
+      if (created) onStarted(created, { input }, mounted.current);
     }
   }
 
@@ -481,15 +516,20 @@ function ChatView({
   agents,
   profiles,
   initial,
+  onDraftChanged,
+  onSendFailed,
+  onAttachmentsUploaded,
   onTitleMaybeChanged,
   onConvUpdated,
 }: {
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
-  // pending text + already-uploaded attachments handed off from a draft that
-  // created this conversation via the paperclip (consumed once, on mount).
-  initial?: { input?: string; attachments?: ChatAttachment[] };
+  // Unsent text + already-uploaded attachments to start from (read once, on mount).
+  initial?: ComposerDraft;
+  onDraftChanged: (id: number, draft: ComposerDraft) => void;
+  onSendFailed: (id: number, draft: ComposerDraft) => void;
+  onAttachmentsUploaded: (id: number, attachments: ChatAttachment[]) => void;
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
 }) {
@@ -498,6 +538,10 @@ function ChatView({
   const [state, dispatch] = React.useReducer(chatViewReducer, initial, initChatViewState);
   const { messages, running, historyLoaded, hasMore } = state.transcript;
   const { input, attachments } = state.composer;
+  // Keep the page's draft in step, so reopening restores only what is still unsent.
+  React.useEffect(() => {
+    onDraftChanged(conv.id, { input, attachments });
+  }, [conv.id, input, attachments, onDraftChanged]);
   const sending = state.requests.send.pending;
   const stopping = state.requests.stop.pending;
   const uploading = state.requests.upload.pending;
@@ -507,7 +551,22 @@ function ChatView({
   const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
+  const turboOn = conv.turbo ?? true;
+  const [turboBusy, setTurboBusy] = React.useState(false);
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
+
+  async function toggleTurbo(next: boolean) {
+    if (turboBusy) return;
+    setTurboBusy(true);
+    try {
+      await api.setConversationTurbo(conv.id, next);
+      onConvUpdated();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setTurboBusy(false);
+    }
+  }
 
   async function changeProfile(id: number | null) {
     try {
@@ -613,62 +672,58 @@ function ChatView({
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
-  const atBottomRef = React.useRef(true);
   const viewport = React.useCallback(
     () => (contentRef.current?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null,
     [],
   );
-  // Scroll-up loads one older page and prepends it, preserving the visual position
-  // so the view doesn't jump (record height/offset before, restore the delta after).
-  const loadEarlier = React.useCallback(async () => {
-    if (loadingMoreRef.current || !hasMoreRef.current) return;
-    const vp = viewport();
-    if (!vp) return;
-    loadingMoreRef.current = true;
-    const prevH = vp.scrollHeight;
-    const prevTop = vp.scrollTop;
-    try {
-      const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
-      dispatch({ type: "olderHistoryMerged", items: r.items, hasMore: r.hasMore });
-      if (r.items.length) earliestRef.current = r.items[0].seq;
-      hasMoreRef.current = r.hasMore;
-      requestAnimationFrame(() => {
-        const v = viewport();
-        if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
-      });
-    } catch {
-      /* transient — a later scroll retries */
-    } finally {
-      loadingMoreRef.current = false;
-    }
-  }, [conv.id, viewport]);
-  React.useEffect(() => {
-    const vp = viewport();
-    if (!vp) return;
-    const onScroll = () => {
+  // Scroll-up loads one older page and preserves the visible row unless the reader jumps to the end.
+  const loadEarlier = React.useCallback(
+    async (restoreAfterPrepend: () => void) => {
+      if (loadingMoreRef.current || !hasMoreRef.current) return;
+      loadingMoreRef.current = true;
+      try {
+        const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
+        dispatch({ type: "olderHistoryMerged", items: r.items, hasMore: r.hasMore });
+        if (r.items.length) earliestRef.current = r.items[0].seq;
+        hasMoreRef.current = r.hasMore;
+        requestAnimationFrame(restoreAfterPrepend);
+      } catch {
+        /* transient — a later scroll retries */
+      } finally {
+        loadingMoreRef.current = false;
+      }
+    },
+    [conv.id],
+  );
+  const ignoreTranscriptScroll = React.useCallback(
+    () => Boolean(approvalFocus.state && !focusHistory.ready),
+    [approvalFocus.state, focusHistory.ready],
+  );
+  const handleTranscriptScroll = React.useCallback(
+    (vp: HTMLElement, restoreAfterPrepend: () => void) => {
       if (approvalFocus.state && !focusHistory.ready) return;
-      atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
-      if (vp.scrollTop <= 80) void loadEarlier(); // near top → pull an older page
-    };
-    vp.addEventListener("scroll", onScroll, { passive: true });
-    return () => vp.removeEventListener("scroll", onScroll);
-  }, [viewport, loadEarlier, approvalFocus.state, focusHistory.ready]);
+      if (vp.scrollTop <= 80) void loadEarlier(restoreAfterPrepend); // near top → pull an older page
+    },
+    [approvalFocus.state, focusHistory.ready, loadEarlier],
+  );
+  const { showScrollToBottom, scrollToBottom, resetToBottom, syncBottom } = useStickyBottomScroll({
+    getViewport: viewport,
+    contentRef,
+    rebindKey: conv.id,
+    suppressAutoScroll: Boolean(approvalFocus.state),
+    ignoreScroll: ignoreTranscriptScroll,
+    onScroll: handleTranscriptScroll,
+  });
   // open/switch a conversation → jump to the latest (bottom)
   // biome-ignore lint/correctness/useExhaustiveDependencies: changing conversations intentionally retriggers the scroll reset.
   React.useLayoutEffect(() => {
-    const vp = viewport();
-    if (vp) {
-      vp.scrollTop = vp.scrollHeight;
-      atBottomRef.current = true;
-    }
-  }, [conv.id, viewport]);
+    resetToBottom();
+  }, [conv.id, resetToBottom]);
   // new activity → stick to bottom only if the user is already pinned there
   // biome-ignore lint/correctness/useExhaustiveDependencies: message and running changes intentionally retrigger bottom anchoring.
   React.useLayoutEffect(() => {
-    if (approvalFocus.state || !atBottomRef.current) return;
-    const vp = viewport();
-    if (vp) vp.scrollTop = vp.scrollHeight;
-  }, [messages, running, viewport, approvalFocus.state]);
+    syncBottom();
+  }, [messages, running, syncBottom]);
 
   // Per-conversation token total, live — same accounting as the main-agent
   // console: completed runs' `result` sum + the in-progress run's latest `usage`.
@@ -707,6 +762,8 @@ function ChatView({
     try {
       const r = await api.chatUpload("session", `conv-${conv.id}`, files);
       dispatch({ type: "attachmentsUploaded", attachments: r.attachments });
+      // also in the page's draft, in case this conversation was left meanwhile
+      onAttachmentsUploaded(conv.id, r.attachments);
     } catch (e) {
       toast.error(t("Upload failed: {error}", { error: (e as Error).message }));
     } finally {
@@ -727,8 +784,10 @@ function ChatView({
       dispatch({ type: "transcriptChanged", patch: { running: true } });
     } catch (e) {
       toast.error(t("Send failed: {error}", { error: (e as Error).message }));
-      // restore so the user doesn't lose their text and attachments
+      // restore so the user doesn't lose their text and attachments, here and in
+      // the page's draft in case this conversation was left meanwhile
       dispatch({ type: "messageSendFailed", input: msg, attachments: atts });
+      onSendFailed(conv.id, { input: msg, attachments: atts });
     } finally {
       dispatch({ type: "request/finished", key: "send" });
     }
@@ -766,7 +825,28 @@ function ChatView({
         )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
-        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
+        <label
+          htmlFor={`conv-turbo-${conv.id}`}
+          title={t("Turbo mode (accept approvals automatically)")}
+          className={cn(
+            "flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs transition-colors",
+            turboOn
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+              : "text-muted-foreground",
+          )}
+        >
+          <ZapIcon className="size-3 shrink-0" />
+          <span>{t("Turbo")}</span>
+          <Switch
+            id={`conv-turbo-${conv.id}`}
+            aria-label={t("Turbo mode (accept approvals automatically)")}
+            checked={turboOn}
+            disabled={turboBusy}
+            onCheckedChange={(checked) => void toggleTurbo(checked)}
+            className="scale-75"
+          />
+        </label>
+        <div className="text-muted-foreground ms-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={t("Agent loop turns (model calls)")} className="tabular-nums">
               {t("{count} turns", { count: tokenTotal.turns })}
@@ -787,30 +867,33 @@ function ChatView({
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
       {/* messages */}
-      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {messages.length === 0 && !running ? (
-            <div className="text-muted-foreground py-10 text-center text-sm">
-              {t('Start a conversation with "{name}"', { name: agent?.name ?? conv.agent_key })}
-            </div>
-          ) : (
-            <>
-              {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">
-                  {t("Scroll up to load earlier messages…")}
-                </div>
-              )}
-              <Transcript
-                activity={messages}
-                live={running}
-                chat
-                fetchDetail={fetchDetail}
-                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
-              />
-            </>
-          )}
-        </div>
-      </ScrollArea>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+          <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+            {messages.length === 0 && !running ? (
+              <div className="text-muted-foreground py-10 text-center text-sm">
+                {t('Start a conversation with "{name}"', { name: agent?.name ?? conv.agent_key })}
+              </div>
+            ) : (
+              <>
+                {hasMore && (
+                  <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">
+                    {t("Scroll up to load earlier messages…")}
+                  </div>
+                )}
+                <Transcript
+                  activity={messages}
+                  live={running}
+                  chat
+                  fetchDetail={fetchDetail}
+                  focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+                />
+              </>
+            )}
+          </div>
+        </ScrollArea>
+        <ScrollToBottomButton visible={showScrollToBottom} onClick={scrollToBottom} />
+      </div>
 
       <Composer
         value={input}
@@ -895,7 +978,7 @@ const ConversationItem = React.memo(function ConversationItem({
   return (
     <div
       className={cn(
-        "group flex min-w-0 items-center gap-1 rounded-md pr-1 transition-colors",
+        "group flex min-w-0 items-center gap-1 rounded-md pe-1 transition-colors",
         active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
       )}
     >
@@ -904,7 +987,7 @@ const ConversationItem = React.memo(function ConversationItem({
           checked={selectedForDelete}
           onCheckedChange={(checked) => onSelectedForDeleteChange(conv.id, checked === true)}
           aria-label={t('Select conversation "{title}"', { title: conv.title || t("New conversation") })}
-          className="ml-1 shrink-0"
+          className="ms-1 shrink-0"
         />
       )}
       {renaming ? (
@@ -931,7 +1014,7 @@ const ConversationItem = React.memo(function ConversationItem({
           onClick={() => onSelect(conv.id)}
           onDoubleClick={() => onStartRename(conv)}
           title={t("Double-click to rename")}
-          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
+          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-start"
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label={t("Pinned")} />}
@@ -1032,7 +1115,7 @@ function AgentGroupHeader({
       aria-expanded={!collapsed}
       title={collapsed ? t('Expand "{name}"', { name: group.name }) : t('Collapse "{name}"', { name: group.name })}
       className={cn(
-        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-left font-medium text-[11px] transition-colors hover:bg-accent/50",
+        "sticky top-0 z-10 flex min-w-0 items-center gap-1.5 rounded-md bg-card px-1.5 py-1 text-start font-medium text-[11px] transition-colors hover:bg-accent/50",
         collapsed && hasActive ? "text-foreground" : "text-muted-foreground",
       )}
     >
@@ -1075,7 +1158,7 @@ export default function ChatPage() {
   // selectionMode gates the multi-select UI: off by default (clean list, no
   // checkboxes); the header "Select" button turns it on, "Done" turns it off and
   // clears the selection.
-  const { selectionMode, selection: selectedConversationIds, bulkDeleteOpen, pendingByConv } = state;
+  const { selectionMode, selection: selectedConversationIds, bulkDeleteOpen, draftByConv } = state;
   const bulkDeleting = state.requests.bulkDelete.pending;
   const selectConversation = React.useCallback(
     (id: number | null) => {
@@ -1083,6 +1166,18 @@ export default function ChatPage() {
     },
     [setSelectedId],
   );
+
+  const saveDraft = React.useCallback((id: number, draft: ComposerDraft) => {
+    dispatch({ type: "draftChanged", id, draft });
+  }, []);
+
+  const keepRejectedDraft = React.useCallback((id: number, draft: ComposerDraft) => {
+    dispatch({ type: "sendFailed", id, draft });
+  }, []);
+
+  const keepUploadedAttachments = React.useCallback((id: number, attachments: ChatAttachment[]) => {
+    dispatch({ type: "attachmentsUploaded", id, attachments });
+  }, []);
 
   const conversationListSeq = React.useRef(0);
   const reloadConvs = React.useCallback(async () => {
@@ -1241,10 +1336,6 @@ export default function ChatPage() {
     else dispatch({ type: "selection/cleared" });
   }
 
-  function exitSelectionMode() {
-    dispatch({ type: "selectionModeExited" });
-  }
-
   const del = React.useCallback(
     async (id: number) => {
       try {
@@ -1293,6 +1384,8 @@ export default function ChatPage() {
       void reloadConvs();
     } catch (error) {
       toast.error(t("Bulk delete failed: {error}", { error: (error as Error).message }));
+      // Earlier batches may have succeeded: uncheck those and drop their drafts.
+      for (const id of deleted) dispatch({ type: "conversationDeleted", id });
       void reloadConvs();
     } finally {
       dispatch({ type: "request/finished", key: "bulkDelete" });
@@ -1390,7 +1483,7 @@ export default function ChatPage() {
                       {t("Delete")}
                     </Button>
                   )}
-                  <Button size="sm" variant="ghost" onClick={exitSelectionMode}>
+                  <Button size="sm" variant="ghost" onClick={() => dispatch({ type: "selectionModeExited" })}>
                     {t("Done")}
                   </Button>
                 </div>
@@ -1501,7 +1594,10 @@ export default function ChatPage() {
               conv={selected}
               agents={agents}
               profiles={profiles}
-              initial={pendingByConv[selected.id]}
+              initial={draftByConv[selected.id]}
+              onDraftChanged={saveDraft}
+              onSendFailed={keepRejectedDraft}
+              onAttachmentsUploaded={keepUploadedAttachments}
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
             />
@@ -1514,12 +1610,12 @@ export default function ChatPage() {
               agents={chatAgents}
               profiles={profiles}
               defaultAgentKey={agentFilter}
-              onStarted={(c, pending) => {
+              onStarted={(c, pending, select = true) => {
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the
                 // async reloadConvs lands); reloadConvs then reconciles titles etc.
                 dispatch({ type: "conversationStarted", conversation: c, pending });
-                setSelectedId(c.id);
+                if (select) setSelectedId(c.id);
                 void reloadConvs();
               }}
             />

@@ -14,10 +14,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -170,7 +172,9 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testToolReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
 		writeErr(w, 400, "invalid request body")
 		return
 	}
@@ -367,6 +371,9 @@ func maskToolExec(raw json.RawMessage) json.RawMessage {
 			e[k], e[k+"_set"] = maskedSecret(s), s != ""
 		}
 	}
+	if u, ok := e["url"].(string); ok {
+		e["url"] = maskURLUserinfoPassword(u)
+	}
 	out, _ := json.Marshal(e)
 	return out
 }
@@ -475,7 +482,9 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
 		if len(in) > 0 {
-			_ = json.Unmarshal(in, &params)
+			dec := json.NewDecoder(bytes.NewReader(in))
+			dec.UseNumber()
+			_ = dec.Decode(&params)
 		}
 		if params == nil {
 			params = map[string]any{}
@@ -552,7 +561,10 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	}
 	// Reuse the low-level run Bash also uses (via the Bash CoreTool.Call): it
 	// automatically inherits the safety floor/timeout/proxy env/output overflow. The tool is a peer of Bash sharing that low level, not routed through the Bash tool for the model to call.
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	bashIn := commandToolBashInput(cmd, spec.TimeoutMs)
+	// Keep the actor's mutation lease fresh: the command can outlast its TTL. It
+	// starts before the timeout below, so it also covers the cleanup after it.
+	defer intercept.StartStatefulHeartbeat(ctx)()
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
@@ -571,10 +583,7 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 		if serr != nil {
 			res = actool.Errorf(fmt.Sprintf("sandbox command tool failed (ARTEX_SANDBOX=required, no local fallback): %v", serr))
 		} else {
-			out := sresp.Stdout
-			if sresp.Stderr != "" {
-				out += "\n" + sresp.Stderr
-			}
+			out := agent.FormatSandboxOutput(sresp.Stdout, sresp.Stderr)
 			if sresp.ExitCode != 0 || sresp.TimedOut {
 				res = actool.Errorf(fmt.Sprintf("%s\n\n[exit code %d]", actool.Capture(tc, out), sresp.ExitCode))
 			} else {
@@ -588,6 +597,18 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 		intercept.RecordStatefulReadOnly(ctx, key, nil, cmd, "")
 	}
 	return res, err
+}
+
+// commandToolBashInput is the Bash input a command tool runs on the host. Bash
+// applies its own 120s default when timeout_ms is absent, which would cut a
+// longer tool timeout short.
+func commandToolBashInput(cmd string, timeoutMs int) json.RawMessage {
+	args := map[string]any{"command": cmd}
+	if timeoutMs > 0 {
+		args["timeout_ms"] = timeoutMs
+	}
+	in, _ := json.Marshal(args)
+	return in
 }
 
 // ---------- script (Python only): temp file + stdin JSON + env ----------
@@ -630,10 +651,7 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		if serr != nil {
 			err = fmt.Errorf("sandbox script tool failed (ARTEX_SANDBOX=required, no local fallback): %w", serr)
 		} else {
-			body = sresp.Stdout
-			if sresp.Stderr != "" {
-				body += "\n" + sresp.Stderr
-			}
+			body = formatSandboxScriptOutput(sresp)
 			if sresp.ExitCode != 0 || sresp.TimedOut {
 				err = fmt.Errorf("%s\n[exit code %d]", strings.TrimSpace(body), sresp.ExitCode)
 			}
@@ -646,6 +664,14 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	}
 	intercept.RecordStatefulReadOnly(ctx, key, rawParams, spec.Code, "")
 	return actool.Text(actool.Capture(tc, body)), nil
+}
+
+// formatSandboxScriptOutput is a sandboxed script tool's output before the
+// caller's single actool.Capture: the worker's own policy diagnostics first (a
+// script that prints a lot must not hide the warning), then the script's output.
+// Capturing here too would spill the same output twice.
+func formatSandboxScriptOutput(resp sandbox.ExecResponse) string {
+	return agent.FormatSandboxOutput(resp.Stdout, resp.Stderr)
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
@@ -681,7 +707,7 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	c := exec.CommandContext(runCtx, interp, "-P", tmp)
 	c.Dir = workDir
 	// The allowlist as the executor (execenv_unix.go), then the session proxy env.
 	c.Env = append(agentProcessEnv(priv), sessionEnv...)
@@ -705,6 +731,11 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 // ---------- http: native request + proxy ----------
 
+// httpToolTransportHook is an optional test hook invoked in runHTTPTool right
+// after the call's transport is built, allowing deterministic tests of an
+// operator state change during the call (always nil in production).
+var httpToolTransportHook func()
+
 func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
 	_ = json.Unmarshal(execRaw, &spec)
@@ -723,6 +754,13 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	if originErr != nil {
 		return actool.Errorf(originErr.Error()), nil
 	}
+	// The proxy of the call is chosen once, from the operator's capture and
+	// global proxy state as it is now. The scope check and the gate of the
+	// tool's own proxy, the transport and its dialer all use this one choice:
+	// a change of that state during the call cannot leave the transport on
+	// the tool's own proxy with a check or a pinned dialer that was skipped
+	// because another read saw the recording or global proxy.
+	toolProxy := s.chooseHTTPToolProxy(spec)
 	// ARTEX_SANDBOX=required: the request leaves from the panel process, not from
 	// the task's worker container and its egress proxy. The task's egress policy,
 	// the one WebFetch enforces, applies here to the URL, to every redirect hop
@@ -741,6 +779,17 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
 			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
 		}
+		// With the gate on, the tool's own proxy is a target too (below). It
+		// must be in the egress scope first, so a proxy the sandbox would refuse
+		// at the dial opens no approval request. CheckURL reads the host and
+		// accepts web schemes only, so a socks5 proxy is checked as http.
+		if proxy := toolProxy.own; proxy != "" && intercept.GateOn(ctx) {
+			if u, err := url.Parse(gateProxyURL(proxy)); err == nil && u.Host != "" {
+				if err := sbPolicy.CheckURL(ctx, "http://"+u.Host+"/"); err != nil {
+					return actool.Errorf("sandbox http tool blocked: tool proxy: " + err.Error()), nil
+				}
+			}
+		}
 	}
 	// The hook saw the parameters, not the URL they render (nor a URL written in
 	// the template): the target gate reads the rendered URL here, before the
@@ -750,16 +799,16 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	}
 	// The tool's own proxy is a connection the panel opens too: with the gate
 	// on it is a target, as a proxy named on a Bash command line is, and the
-	// dial is checked again (httpToolTransport). Gate off, it is not checked,
-	// like the tool URL itself, which may name a loopback or private address
-	// in that mode. In required mode the sandbox policy checks the proxy dial.
-	if sbPolicy == nil {
-		if proxy := s.toolOwnProxy(spec); proxy != "" {
-			// The proxy is a direct hop: ARTEX dials it itself, so its pin binds
-			// the addresses the approval resolved, not the name alone.
-			if res := intercept.GateRenderedURL(intercept.WithDirectHop(ctx), key, gateProxyURL(proxy)); res.Code != "" {
-				return actool.Errorf(guard.TargetBlockMessage(res)), nil
-			}
+	// dial is checked again (httpToolTransport, or sandboxHTTPTransport in
+	// required mode). Gate off, it is not checked, like the tool URL itself,
+	// which may name a loopback or private address in that mode. In required
+	// mode too: the sandbox scope says where the panel may connect, not which
+	// targets the operator approved.
+	if proxy := toolProxy.own; proxy != "" {
+		// The proxy is a direct hop: ARTEX dials it itself, so its pin binds
+		// the addresses the approval resolved, not the name alone.
+		if res := intercept.GateRenderedURL(intercept.WithDirectHop(ctx), key, gateProxyURL(proxy)); res.Code != "" {
+			return actool.Errorf(guard.TargetBlockMessage(res)), nil
 		}
 	}
 	if err := intercept.CheckStatefulTool(ctx, key, nil, rawURL, method); err != nil {
@@ -794,12 +843,45 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// under the noise profile (off by default: the base transport itself). It is
 	// resolved per request, so a changed profile applies to the next call.
 	var base http.RoundTripper = http.DefaultTransport
-	tr := s.httpToolTransport(ctx, key, spec)
+	if toolProxy.own == "" && toolProxy.caFile != "" && !agent.SandboxRequired() {
+		if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+			toolProxy.url = agent.RecordingProxyTaskURLFor(toolProxy.url, strconv.FormatInt(ri.TaskID, 10), false)
+		}
+	}
+	tr, recorder := s.httpToolTransport(ctx, key, toolProxy)
+	if httpToolTransportHook != nil {
+		httpToolTransportHook()
+	}
 	if sbPolicy != nil {
-		tr = sandboxHTTPTransport(tr, policyFn)
+		// The gate is not read here: in a call with a target scope the tool's
+		// own proxy is always dialled through the pinned dialer, which reads the
+		// gate at the dial and, with the gate off there, dials the address the
+		// sandbox allowed. A gate switched off now and back on before the
+		// connection cannot leave the proxy dialled without it.
+		var proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)
+		if _, scoped := intercept.TargetScopeFromContext(ctx); scoped && toolProxy.own != "" {
+			proxyDial = intercept.PinnedDialerDirectAt(key)
+		}
+		// Through the recording proxy (use_recording_proxy with capture on)
+		// the transport dials the proxy, not the target: that hop is opened
+		// without the egress check. The tool's own proxy stays a checked hop.
+		hop := ""
+		if toolProxy.own == "" {
+			hop = agent.SandboxProxyHop(toolProxy.url)
+		}
+		tr = sandboxHTTPTransportVia(tr, policyFn, hop, proxyDial)
 	}
 	if tr != nil {
 		base = tr
+		if emit := intercept.TaskActivityEmitter(ctx); recorder && emit != nil {
+			observer := &nativeHTTPObserver{base: tr, origin: req.URL}
+			base = observer
+			defer func() {
+				for _, receipt := range observer.receipts {
+					emit(db.Activity{Kind: "native_http_response_id", Tool: key, Metadata: encodeJSON(receipt)})
+				}
+			}()
+		}
 	}
 	client.Transport = egress.Current().Transport(key, base)
 	resp, err := client.Do(req)
@@ -815,14 +897,105 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 }
 
 // httpToolHasSecrets reports whether an HTTP tool carries stored values the API
-// masks: any non-empty header value or body.
+// masks: any non-empty header value or body, or a credential in the url's
+// userinfo. A password written as https://user:pass@host is a stored secret
+// too, and a tool saved before the save-time refusal below still carries one.
 func httpToolHasSecrets(spec httpExec) bool {
 	for _, v := range spec.Headers {
 		if strings.TrimSpace(v) != "" {
 			return true
 		}
 	}
-	return strings.TrimSpace(spec.Body) != ""
+	if strings.TrimSpace(spec.Body) != "" {
+		return true
+	}
+	return urlCarriesUserinfo(spec.URL)
+}
+
+// urlCarriesUserinfo reports whether the authority of a tool url names a user,
+// which is where a credential would sit: https://user:pass@host/. The authority
+// is read as text because a url template may carry a {param} in the host, which
+// url.Parse refuses, and such a template is allowed for a tool without stored
+// secrets.
+func urlCarriesUserinfo(raw string) bool {
+	_, rest, ok := urlAuthoritySplit(strings.TrimSpace(raw))
+	if !ok {
+		return false
+	}
+	authority := rest
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority = rest[:end]
+	}
+	return strings.Contains(authority, "@")
+}
+
+// isURLScheme reports whether s is a url scheme: a letter followed by letters,
+// digits, '+', '-' or '.'. A "://" that sits inside a path, query or fragment
+// ("{base}/v1?next=https://...") belongs to that text, not to a scheme.
+func isURLScheme(s string) bool {
+	// A template may stand in for the scheme itself: "{scheme}://svc:pw@host" is a
+	// url with an authority, and the credential in it has to be seen.
+	if len(s) > 1 && s[0] == '{' && s[len(s)-1] == '}' {
+		return true
+	}
+	if s == "" || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// urlAuthoritySplit splits a url into the text before its authority and the
+// authority with everything after it. A network-path reference ("//host/path")
+// has no scheme and still carries an authority, which url.Parse also recognized.
+func urlAuthoritySplit(s string) (head, rest string, ok bool) {
+	// The leading "//" is checked first: a network-path url can carry a "://" of
+	// its own inside its query ("//svc:pw@host/v1?next=https://other"), and
+	// finding that one first would put the authority in the wrong place.
+	if strings.HasPrefix(s, "//") {
+		return "//", s[2:], true
+	}
+	if i := strings.Index(s, "://"); i >= 0 && isURLScheme(s[:i]) {
+		return s[:i+3], s[i+3:], true
+	}
+	return "", "", false
+}
+
+// maskURLUserinfoPassword replaces the password of a tool url's userinfo, so a
+// row stored before the save-time refusal does not show it in the console. The
+// user name stays: it names the account the tool used.
+//
+// The authority is read as text, not through url.Parse: a legacy row may carry a
+// host template ("https://svc:pw@{host}/v1"), which does not parse, and a parsed
+// url would also re-encode a path parameter ("/v1/{id}" becomes "/v1/%7Bid%7D")
+// in the value the editor hands back to the operator. Only the password changes.
+func maskURLUserinfoPassword(raw string) string {
+	s := strings.TrimSpace(raw)
+	head, rest, ok := urlAuthoritySplit(s)
+	if !ok {
+		return raw
+	}
+	authority, tail := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, tail = rest[:end], rest[end:]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return raw
+	}
+	userinfo := authority[:at]
+	colon := strings.Index(userinfo, ":")
+	if colon < 0 {
+		return raw // a user name without a password
+	}
+	return head + userinfo[:colon] + ":" + maskedSecret("url") + "@" + authority[at+1:] + tail
 }
 
 // validateHTTPToolExec refuses a secret-bearing HTTP tool whose url authority is
@@ -836,6 +1009,13 @@ func validateHTTPToolExec(e map[string]any) error {
 	var spec httpExec
 	if json.Unmarshal(raw, &spec) != nil {
 		return errors.New("invalid HTTP tool exec")
+	}
+	// A credential in the url is shown in clear, follows a parameterized host
+	// to any third party, and makes https://api.example.com@evil.example look
+	// like the host it is not. A header value is masked and pinned to a fixed
+	// origin, so that is where a credential belongs.
+	if urlCarriesUserinfo(spec.URL) {
+		return errors.New("a custom HTTP tool cannot carry a credential in its url: put it in a header, which the API masks and pins to the tool's origin")
 	}
 	if !httpToolHasSecrets(spec) {
 		return nil
@@ -961,7 +1141,25 @@ func sandboxRedirectCheck(policy func(context.Context) *sandbox.EgressPolicy, ch
 // not: no connection outlives the call it was checked for. The policy is
 // resolved on every dial, like the redirect check, so a scope change while the
 // call is in flight is enforced on the next connection.
-func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy) *http.Transport {
+//
+// proxyDial is set for the tool's own proxy in a call with a target scope,
+// whatever the gate state when the transport is built
+// (intercept.PinnedDialerDirectAt): it opens each connection in place of tr's
+// dialer, given the proxy name and the address the sandbox dialer allowed. It
+// reads the gate at the dial: gate off, it dials that address; gate on, the
+// gate decides on the name as outside required mode. Under a pin, a grant or a
+// stored exemption the proxy is dialled at that address only when it is one
+// the decision compared, so a name that answers another in-scope address after
+// the approval is not dialled. A derived exemption does not compare: it dials
+// the address the sandbox dialer allowed.
+func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)) *http.Transport {
+	return sandboxHTTPTransportVia(tr, policy, "", proxyDial)
+}
+
+// sandboxHTTPTransportVia is sandboxHTTPTransport for a transport whose proxy
+// is the recording proxy at hop (agent.SandboxProxyHop): the connection to
+// exactly hop is not checked against the policy, every other one is.
+func sandboxHTTPTransportVia(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, hop string, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)) *http.Transport {
 	if tr == nil {
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok {
@@ -977,7 +1175,13 @@ func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sand
 		if pol == nil {
 			return nil, errors.New("sandbox http tool blocked: missing task egress policy")
 		}
-		return agent.SandboxScopeDialContext("http tool", pol, baseDial)(ctx, network, addr)
+		dial := baseDial
+		if proxyDial != nil {
+			dial = func(ctx context.Context, network, at string) (net.Conn, error) {
+				return proxyDial(ctx, network, addr, at)
+			}
+		}
+		return agent.SandboxScopeDialContextVia("http tool", pol, hop, dial)(ctx, network, addr)
 	}
 	return tr
 }
@@ -986,19 +1190,23 @@ func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sand
 // (http.DefaultTransport). A call through a proxy keeps httpProxyTransport: it
 // dials the proxy, which makes the connection to the target. A direct call in
 // a gated scope connects through the pinned dialer, to addresses a pin covers;
-// so does the tool's own proxy outside required mode.
-func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExec) *http.Transport {
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		if intercept.GateOn(ctx) && !agent.SandboxRequired() && s.toolOwnProxy(spec) != "" {
+// so does the tool's own proxy outside required mode. In required mode the
+// proxy was gated in runHTTPTool and the sandbox dialer connects only to the
+// in-scope address it resolved, and with the gate on only through the gate's
+// pinned dialer (sandboxHTTPTransport). proxy is the call's choice from
+// chooseHTTPToolProxy, the one runHTTPTool checked.
+func (s *Server) httpToolTransport(ctx context.Context, key string, proxy httpToolProxy) (*http.Transport, bool) {
+	if tr, recorder := s.httpProxyTransport(proxy); tr != nil {
+		if intercept.GateOn(ctx) && !agent.SandboxRequired() && proxy.own != "" {
 			// The proxy hop is direct: the dial resolves and pins its addresses,
 			// so a proxy name that later answers another address is refused.
 			tr.DialContext = intercept.PinnedDialerDirect(key)
 			tr.DisableKeepAlives = true
 		}
-		return tr
+		return tr, recorder
 	}
 	if !intercept.GateOn(ctx) {
-		return nil
+		return nil, false
 	}
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -1010,30 +1218,51 @@ func (s *Server) httpToolTransport(ctx context.Context, key string, spec httpExe
 	tr.DialContext = intercept.PinnedDialer(key, true)
 	// One request per call: no idle connection outlives the call.
 	tr.DisableKeepAlives = true
-	return tr
+	return tr, false
 }
 
-// httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
-	proxyStr := proxyURLString(spec.Proxy)
-	var caFile string
+// httpToolProxy is the proxy one http tool call goes through, read once per
+// call (see chooseHTTPToolProxy).
+type httpToolProxy struct {
+	url    string // the proxy URL, "" when the call is direct
+	caFile string // the recording proxy's CA certificate, when url is that proxy
+	own    string // url when it is the tool's own exec.proxy, else ""
+}
+
+// chooseHTTPToolProxy chooses the proxy of an http tool call from its exec
+// and the operator's state: use_recording_proxy routes through the recording
+// proxy and trusts its CA while capture is on, else through the global proxy
+// when one is set. own is the tool's own exec.proxy when the call goes
+// through it, "" when the call is direct or goes through the recording or
+// global proxy, endpoints the gate exempts as configured.
+func (s *Server) chooseHTTPToolProxy(spec httpExec) httpToolProxy {
 	if spec.UseRecordingProxy {
 		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
-			proxyStr = proxyURLString(tr.ProxyAddr())
-			caFile = tr.CACertPath()
-		} else if addr := proxyURLString(s.m.GlobalProxy()); addr != "" {
-			proxyStr = addr
+			return httpToolProxy{url: proxyURLString(tr.ProxyAddr()), caFile: tr.CACertPath()}
+		}
+		if addr := proxyURLString(s.m.GlobalProxy()); addr != "" {
+			return httpToolProxy{url: addr}
 		}
 	}
-	if proxyStr == "" {
-		return nil
+	proxy := proxyURLString(spec.Proxy)
+	if _, err := url.Parse(proxy); err != nil {
+		return httpToolProxy{} // direct
 	}
-	pu, err := url.Parse(proxyStr)
+	return httpToolProxy{url: proxy, own: proxy}
+}
+
+// httpProxyTransport builds a Transport for the call's proxy, or nil (direct).
+// The recording proxy's transport trusts its CA.
+func (s *Server) httpProxyTransport(proxy httpToolProxy) (*http.Transport, bool) {
+	if proxy.url == "" {
+		return nil, false
+	}
+	pu, err := url.Parse(proxy.url)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	caFile := proxy.caFile
 	if caFile != "" {
 		// Keep recorded HTTP requests on separate connections across redirects.
 		tr.DisableKeepAlives = true
@@ -1044,27 +1273,10 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 			}
 		}
 	}
-	return tr
-}
-
-// toolOwnProxy returns the proxy URL of the tool's own exec.proxy when the call
-// goes through it, "" when the call is direct or goes through the recording or
-// global proxy, endpoints the gate exempts as configured (see
-// httpProxyTransport).
-func (s *Server) toolOwnProxy(spec httpExec) string {
-	if spec.UseRecordingProxy {
-		if tr := s.m.Traffic(); tr != nil && s.m.TrafficEnabled() {
-			return ""
-		}
-		if proxyURLString(s.m.GlobalProxy()) != "" {
-			return ""
-		}
-	}
-	proxy := proxyURLString(spec.Proxy)
-	if _, err := url.Parse(proxy); err != nil {
-		return "" // httpProxyTransport goes direct
-	}
-	return proxy
+	// This is the same selection that built the transport. A global or
+	// explicitly configured proxy can have the very same loopback address.
+	ip, _ := netip.ParseAddr(pu.Hostname())
+	return tr, caFile != "" && pu.User == nil && ip.Unmap().IsLoopback()
 }
 
 // gateProxyURL is a tool proxy as the gate reads it: without credentials,
@@ -1146,6 +1358,14 @@ func scalarStr(v any) (string, bool) {
 		return x, true
 	case bool:
 		return fmt.Sprintf("%t", x), true
+	case json.Number:
+		// Integers keep every digit; 80.0 and 1e3 still render as 80 and 1000.
+		if strings.ContainsAny(x.String(), ".eE") {
+			if f, err := x.Float64(); err == nil {
+				return scalarStr(f)
+			}
+		}
+		return x.String(), true
 	case float64:
 		if x == float64(int64(x)) {
 			return fmt.Sprintf("%d", int64(x)), true
@@ -1207,6 +1427,6 @@ func execScriptInSandbox(ctx context.Context, key, code string, rawParams []byte
 	defer root.Remove(paramsName)
 
 	wrapper := "import sys; p, s = sys.argv[1], sys.argv[2]; sys.stdin = open(p, 'r', encoding='utf-8'); code = open(s, 'r', encoding='utf-8').read(); exec(compile(code, '<custom-tool>', 'exec'), {'__name__': '__main__'})"
-	argv := []string{"python3", "-c", wrapper, "/workspace/" + paramsName, "/workspace/" + scriptName}
+	argv := []string{"python3", "-P", "-c", wrapper, "/workspace/" + paramsName, "/workspace/" + scriptName}
 	return agent.ExecInSandbox(ctx, argv, workDir, timeoutMS, sessionEnv)
 }

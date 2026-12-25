@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -53,9 +54,10 @@ type Pack struct {
 }
 
 var (
-	defaultOnce sync.Once
-	defaultPack *Pack
-	defaultErr  error
+	defaultOnce  sync.Once
+	defaultPack  *Pack
+	defaultErr   error
+	cweIDPattern = regexp.MustCompile(`(?i)^CWE-([1-9][0-9]*)$`)
 )
 
 // Default returns the embedded pack, loading it once. A malformed embedded pack
@@ -145,20 +147,27 @@ func (p *Pack) SourceInfo(name string) (SourceInfo, bool) {
 	return s.info, true
 }
 
-// Lookup returns the entry with the exact id in one source.
-func (p *Pack) Lookup(source, id string) (Entry, bool) {
-	if p == nil {
-		return Entry{}, false
+// CanonicalCWE returns the canonical ID for a CWE class only when the ID is
+// present in the embedded MITRE pack. It accepts case and surrounding space,
+// but does not infer a CWE from free-form vulnerability text.
+func CanonicalCWE(value string) string {
+	match := cweIDPattern.FindStringSubmatch(strings.TrimSpace(value))
+	if len(match) != 2 {
+		return ""
 	}
-	s, ok := p.sources[strings.ToLower(strings.TrimSpace(source))]
-	if !ok {
-		return Entry{}, false
+	pack, err := Default()
+	if err != nil || pack == nil {
+		return ""
 	}
-	i, ok := s.byID[strings.ToUpper(strings.TrimSpace(id))]
-	if !ok {
-		return Entry{}, false
+	s := pack.sources["cwe"]
+	if s == nil {
+		return ""
 	}
-	return s.entries[i], true
+	canonical := "CWE-" + match[1]
+	if i, ok := s.byID[canonical]; ok {
+		return s.entries[i].ID
+	}
+	return ""
 }
 
 // Search returns up to limit matches for query in one source and the total

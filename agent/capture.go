@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -39,6 +40,15 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	ctx, cancelPoll := context.WithCancelCause(ctx)
 	defer cancelPoll(nil)
 	pollDet := newPollLoopDetector()
+	// The failure-loop guard is worker-only (WithFailLoopGuard): the engine
+	// settles a worker's ErrFailLoopDetected into an operator handoff and
+	// emits the result activity, but the other runs sharing this capture path
+	// (planner, chat, goals) have no such handling and would skip their
+	// KindResult bookkeeping on the early return.
+	var failDet *failLoopDetector
+	if failLoopGuardFromContext(ctx) {
+		failDet = newFailLoopDetector()
+	}
 	gateHooks, _ := gateConstantHooksFromContext(ctx)
 	gateDet := newGateConstantDetector(gateHooks)
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
@@ -46,6 +56,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	// Observe each model call's stop reason, so a provider refusal is reported as
 	// one (terminalText) and is not answered with an idle-turn rerun (steerHooks).
 	ctx = WithStopTracker(ctx)
+	hookRefusals := newHookRefusalTracker()
+	ctx = withHookRefusalTracker(ctx, hookRefusals)
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
 		if r.Kind == "text" || r.Kind == "tool_result" {
@@ -109,6 +121,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
 			pollDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
+			failDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			gateDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
 				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
@@ -121,8 +134,17 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			out := blocksText(ev.ToolResult.Content)
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+			toolName := toolNames[ev.ToolResult.ToolUseID]
+			var meta json.RawMessage
+			if ev.ToolResult.IsError {
+				if hookRefusals.consume(toolName, out) {
+					meta = json.RawMessage(`{"hook_refused":true}`)
+				} else if refusal, ok := hookRefusals.consumePlatformRefusal(toolName, out); ok {
+					meta, _ = json.Marshal(map[string]any{"platform_refused": true, "platform_refusal": refusal})
+				}
+			}
+			rec(db.Activity{Kind: "tool_result", Tool: toolName, ToolUseID: ev.ToolResult.ToolUseID,
+				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out, Metadata: meta})
 			if gRecs, sweepDetected := gateDet.onToolResultMulti(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError); len(gRecs) > 0 || sweepDetected {
 				if gateHooks.RecordGateConstant != nil {
 					for _, gRec := range gRecs {
@@ -134,7 +156,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 						}
 					}
 				}
-				if sweepDetected {
+				if sweepDetected && !gateHooks.DisableSweepAbort {
 					cancelPoll(ErrSweepLoopDetected)
 					return finalText, reason, ErrSweepLoopDetected
 				}
@@ -142,6 +164,10 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			if pollDet.onToolResult(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError) {
 				cancelPoll(ErrPollLoopDetected)
 				return finalText, reason, ErrPollLoopDetected
+			}
+			if ferr := failDet.onToolResult(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError); ferr != nil {
+				cancelPoll(ferr)
+				return finalText, reason, ferr
 			}
 		case harness.KindText:
 			addDelta("text", ev.Text)

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { DreamerSettings } from "@/components/dreamer-settings";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -51,6 +52,7 @@ import { api } from "@/lib/api";
 import { setVisibleInterval } from "@/lib/polling";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { ScopeApprovalBanner } from "./_components/scope-approval-banner";
 import { initialTaskDetailState, taskDetailReducer } from "./_state/task-detail.reducer";
 import { initTaskLLMControlState, type TaskLLMDraft, taskLLMControlReducer } from "./_state/task-llm-control.reducer";
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -70,6 +72,7 @@ const TABS = [
   { value: "overview", label: t("Overview") },
   { value: "graph", label: t("Exploration graph") },
   { value: "broadcast", label: t("Broadcast") },
+  { value: "dreamer", label: "Dreamer" },
   { value: "findings", label: t("Findings") },
   { value: "retests", label: t("Retests") },
   { value: "assets", label: t("Test assets") },
@@ -147,10 +150,6 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
     if (next) syncDraft();
   };
 
-  const handleProfileIDsChange = (next: string[]) => {
-    dispatch({ type: "profileIDsChanged", profileIDs: next });
-  };
-
   const save = async () => {
     dispatch({ type: "request/started", key: "save" });
     try {
@@ -218,7 +217,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           value={profileIDs}
           rotate={llmRotate}
           onRotateChange={(rotate) => dispatch({ type: "rotateChanged", rotate })}
-          onValueChange={handleProfileIDsChange}
+          onValueChange={(profileIDs) => dispatch({ type: "profileIDsChanged", profileIDs })}
           activeProfileId={activeProfileID}
           onActiveProfileChange={(next) => dispatch({ type: "activeProfileChanged", activeProfileID: next })}
           inputId="task-llm-profiles"
@@ -443,9 +442,12 @@ function TaskDetailInner() {
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header
+        ref={publishHeaderHeight}
+        className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6"
+      >
         <div className="flex items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
+          <SidebarTrigger className="-ms-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks">
               <ArrowLeftIcon />
@@ -534,6 +536,7 @@ function TaskDetailInner() {
           </Button>
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+        <ScopeApprovalBanner key={id} taskId={id} />
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
@@ -541,7 +544,7 @@ function TaskDetailInner() {
               <TabsTrigger key={tabItem.value} value={tabItem.value}>
                 {tabItem.label}
                 {tabItem.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
+                  <span className="ms-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
                   </span>
                 )}
@@ -564,6 +567,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
           <BroadcastTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="dreamer" className="mt-0">
+          <DreamerSettings key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
           <FindingsTab taskId={id} />
@@ -589,6 +595,22 @@ function TaskDetailInner() {
       </div>
     </Tabs>
   );
+}
+
+// publishHeaderHeight keeps --task-header-h on the page root equal to the header's
+// height. The sessions tab sizes its panes from it: the header grows when a banner
+// (scope approval) shows, and a fixed reserve pushed the composer below the screen.
+function publishHeaderHeight(header: HTMLElement | null) {
+  const root = header?.parentElement;
+  if (!header || !root) return;
+  const apply = () => root.style.setProperty("--task-header-h", `${header.offsetHeight}px`);
+  apply();
+  const observer = new ResizeObserver(apply);
+  observer.observe(header);
+  return () => {
+    observer.disconnect();
+    root.style.removeProperty("--task-header-h");
+  };
 }
 
 // useSearchParams must sit under a Suspense boundary for static export.

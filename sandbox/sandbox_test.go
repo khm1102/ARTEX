@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestValidateEnvRejectsForbiddenPatternsAndOversizedValues(t *testing.T) {
@@ -40,6 +42,23 @@ func TestValidateEnvRejectsForbiddenPatternsAndOversizedValues(t *testing.T) {
 	}
 	if err := ValidateEnv(map[string]string{"FOO": "bar", "HTTP_USER_AGENT": "ok"}); err != nil {
 		t.Fatalf("valid env rejected: %v", err)
+	}
+}
+
+func TestFilterPanelEnvKeepsWorkerPythonBytecodeEnv(t *testing.T) {
+	got := FilterPanelEnv([]string{"PYTHONPYCACHEPREFIX=/workspace/c", "PYTHONDONTWRITEBYTECODE=", "PYTHONNOUSERSITE=",
+		"pythonpycacheprefix=/workspace/c", "PythonDontWriteBytecode=", "pythonnousersite=", "FOO=bar"})
+	if len(got) != 1 || got["FOO"] != "bar" {
+		t.Fatalf("panel env = %v, want only FOO", got)
+	}
+}
+
+func TestValidateEnvRefusesWorkerPythonBytecodeEnv(t *testing.T) {
+	for _, k := range []string{"PYTHONPYCACHEPREFIX", "pythonpycacheprefix", "PYTHONDONTWRITEBYTECODE",
+		"PythonDontWriteBytecode", "PYTHONNOUSERSITE", "pythonNoUserSite"} {
+		if err := ValidateEnv(map[string]string{k: ""}); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("ValidateEnv(%s) = %v, want ErrBadRequest", k, err)
+		}
 	}
 }
 
@@ -76,6 +95,14 @@ func (f *fakeBackend) Exec(_ context.Context, taskID string, req ExecRequest) (E
 	f.workers[taskID] = true
 	f.lastExecReq = req
 	return ExecResponse{ExitCode: 0, Stdout: "ran:" + strings.Join(req.Argv, " "), DurationMS: 5}, nil
+}
+func (f *fakeBackend) CancelExec(_ context.Context, taskID, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.workers[taskID] {
+		return fmt.Errorf("%w: %s", ErrNotFound, taskID)
+	}
+	return nil
 }
 func (f *fakeBackend) Kill(_ context.Context, taskID string) error {
 	f.mu.Lock()
@@ -187,6 +214,8 @@ func TestEgressPolicyAndProxyAllowDenyAndDNSPinning(t *testing.T) {
 		switch host {
 		case "rebind.allowed.example":
 			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		case "ipv6-imds.allowed.example":
+			return []netip.Addr{netip.MustParseAddr("fd00:ec2::254")}, nil
 		case "ipv6.allowed.example":
 			return []netip.Addr{netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")}, nil
 		case "ok.allowed.example":
@@ -206,8 +235,8 @@ func TestEgressPolicyAndProxyAllowDenyAndDNSPinning(t *testing.T) {
 		"172.16.0.1",
 		"192.168.1.1",
 		"evil.example",
-		"rebind.allowed.example", // DNS rebinding to IMDS denied!
-		"ipv6.allowed.example",   // IPv6 denied unless in ARTEX_SCOPE_CIDRS!
+		"rebind.allowed.example",    // DNS rebinding to IMDS denied!
+		"ipv6-imds.allowed.example", // IPv6 IMDS denied unless in ARTEX_SCOPE_CIDRS!
 	}
 	for _, h := range deniedHosts {
 		if _, err := polStrict.ResolveAndCheck(context.Background(), h); err == nil {
@@ -216,6 +245,9 @@ func TestEgressPolicyAndProxyAllowDenyAndDNSPinning(t *testing.T) {
 	}
 	if ip, err := polStrict.ResolveAndCheck(context.Background(), "ok.allowed.example"); err != nil || ip.String() != "93.184.216.34" {
 		t.Fatalf("ok.allowed.example = %v %v, want 93.184.216.34", ip, err)
+	}
+	if ip, err := polStrict.ResolveAndCheck(context.Background(), "ipv6.allowed.example"); err != nil || ip.String() != "2606:2800:220:1:248:1893:25c8:1946" {
+		t.Fatalf("ipv6.allowed.example = %v %v, want public global IPv6 allowed", ip, err)
 	}
 
 	// Policy 2: explicit CIDR 127.0.0.1/32 for live HTTP proxy & SOCKS5 proxy tests.
@@ -334,23 +366,37 @@ type composeProject struct {
 // the host environment removed, then appends extra env entries.
 func composeRendered(t *testing.T, extra ...string) composeProject {
 	t.Helper()
+	return renderComposeFiles(t, []string{"../docker-compose.yml", "../docker-compose.sandbox.yml"}, extra...)
+}
+
+func renderComposeFiles(t *testing.T, files []string, extra ...string) composeProject {
+	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker CLI not available")
 	}
 	env := make([]string, 0, len(os.Environ())+3)
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "ARTEX_DOCKER_SOCK=") {
+		// The fixture decides these, never the caller's shell: a developer with
+		// ARTEX_LANDLOCK=off exported must still see the rendered default.
+		if strings.HasPrefix(kv, "ARTEX_DOCKER_SOCK=") || strings.HasPrefix(kv, EnvLandlockMode+"=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken")
+	env = append(env, "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken", "ARTEX_JEPA_TOKEN=test-token")
 	env = append(env, extra...)
-	cmd := exec.Command("docker", "compose", "-f", "../docker-compose.yml", "-f", "../docker-compose.sandbox.yml", "config", "--format", "json")
+	// --env-file /dev/null: Compose would otherwise also read the checkout's
+	// .env, which would make the rendered fixture depend on the developer's file.
+	args := []string{"compose", "--env-file", os.DevNull}
+	for _, file := range files {
+		args = append(args, "-f", file)
+	}
+	cmd := exec.Command("docker", append(args, "config", "--format", "json")...)
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	// Compose can emit warnings on stderr and sensitive values in the rendered JSON.
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker compose config failed: %v\n%s", err, out)
+		t.Fatalf("docker compose config failed: %v", err)
 	}
 	var cfg composeProject
 	if err := json.Unmarshal(out, &cfg); err != nil {
@@ -407,7 +453,104 @@ func TestComposeSandboxConfigBoundary(t *testing.T) {
 	if _, hasRunnerNet := runnerSvc.Networks["runner-net"]; len(runnerSvc.Networks) != 1 || !hasRunnerNet {
 		t.Fatalf("artex-runner must attach ONLY to runner-net, got %+v", runnerSvc.Networks)
 	}
+	// The filesystem policy must reach the runner: unset means enforce in code,
+	// but compose has to forward the operator's opt-out for it to work at all.
+	if got := runnerSvc.Environment[EnvLandlockMode]; got != LandlockEnforce {
+		t.Fatalf("artex-runner %s = %q, want %s", EnvLandlockMode, got, LandlockEnforce)
+	}
+	// And the other direction: an operator's value is forwarded, not overridden.
+	for _, mode := range []string{LandlockOff, LandlockRequired} {
+		rendered := composeRendered(t, EnvLandlockMode+"="+mode)
+		if got := rendered.Services["artex-runner"].Environment[EnvLandlockMode]; got != mode {
+			t.Fatalf("artex-runner %s = %q with %s=%s", EnvLandlockMode, got, EnvLandlockMode, mode)
+		}
+	}
 	assertRunnerSocket(t, cfg, "/var/run/docker.sock")
+}
+
+// Documented Compose overlays must merge and render, not merely parse as
+// standalone YAML. docker-compose.bench.yml is excluded: it references
+// gitignored local artifacts (Dockerfile.bench, bench/.env) absent in CI.
+func TestComposeDocumentedOverlaysRender(t *testing.T) {
+	cases := []struct {
+		name    string
+		files   []string
+		service string
+	}{
+		{"base", []string{"../docker-compose.yml"}, "artex"},
+		{"desktop", []string{"../docker-compose.yml", "../docker-compose.desktop.yml"}, "artex"},
+		{"ghcr-desktop", []string{"../docker-compose.ghcr.yml", "../docker-compose.desktop.yml"}, "artex"},
+		{"orbstack", []string{"../docker-compose.yml", "../docker-compose.desktop.yml", "../docker-compose.orbstack.yml"}, "artex-data-init"},
+		{"egress", []string{"../docker-compose.yml", "../docker-compose.egress.yml"}, "egress-guard"},
+		{"ghidra", []string{"../docker-compose.yml", "../docker-compose.ghidra.yml"}, "ghidra"},
+		{"jepa", []string{"../docker-compose.yml", "../docker-compose.jepa.yml"}, "jepa"},
+		{"ghcr-jepa", []string{"../docker-compose.ghcr.yml", "../docker-compose.jepa.yml"}, "jepa"},
+		{"selinux", []string{"../docker-compose.yml", "../docker-compose.selinux.yml"}, "artex"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := renderComposeFiles(t, tc.files)
+			if _, ok := cfg.Services[tc.service]; !ok {
+				t.Fatalf("rendered compose has no %q service", tc.service)
+			}
+		})
+	}
+}
+
+func TestGHCRComposeLandlockSettings(t *testing.T) {
+	cfg := renderComposeFiles(t, []string{"../docker-compose.ghcr.yml"}, "ARTEX_LANDLOCK=required")
+	if got := cfg.Services["artex-runner"].Environment["ARTEX_LANDLOCK"]; got != "required" {
+		t.Fatalf("GHCR runner mode = %q, want required", got)
+	}
+}
+
+// The compatibility overlay can mask a missing key in the base file.
+func TestComposeLandlockSettings(t *testing.T) {
+	for _, file := range []string{"docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.sandbox.yml"} {
+		raw, err := os.ReadFile("../" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var project struct {
+			Services map[string]struct{ Environment map[string]string }
+		}
+		if err := yaml.Unmarshal(raw, &project); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		const want = "${ARTEX_LANDLOCK:-enforce}"
+		if got := project.Services["artex-runner"].Environment[EnvLandlockMode]; got != want {
+			t.Errorf("%s: %s = %q, want %q", file, EnvLandlockMode, got, want)
+		}
+	}
+}
+
+func TestComposeCostBudgetEnvForwarding(t *testing.T) {
+	wantVars := []string{
+		"ARTEX_TASK_BUDGET_COST",
+		"ARTEX_TASK_BUDGET_USD",
+		"ARTEX_INTENT_BUDGET_COST",
+		"ARTEX_INTENT_BUDGET_USD",
+		"ARTEX_BUDGET_CACHE_FACTOR",
+	}
+	for _, file := range []string{"docker-compose.yml", "docker-compose.ghcr.yml"} {
+		raw, err := os.ReadFile("../" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var project struct {
+			Services map[string]struct{ Environment map[string]string }
+		}
+		if err := yaml.Unmarshal(raw, &project); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		env := project.Services["artex"].Environment
+		for _, k := range wantVars {
+			want := "${" + k + ":-}"
+			if got := env[k]; got != want {
+				t.Errorf("%s: artex environment %s = %q, want %q", file, k, got, want)
+			}
+		}
+	}
 }
 
 // TestComposeRunnerSocketIsConfigurable covers the rootless Podman case (#742):
@@ -466,7 +609,7 @@ func TestDockerBackendRejectsUnsafeExistingNetwork(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"Name":     "artex-task-t1",
 						"Internal": tc.internal,
-						"Labels":   tc.labels,
+						"Driver":   "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": tc.labels,
 					})
 					return
 				}
@@ -506,7 +649,7 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/artex-task-"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Internal": true,
-				"Labels":   map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "tdead"},
+				"Driver":   "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "tdead"},
 			})
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": false, "Labels": map[string]string{}})
@@ -549,10 +692,10 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 		workerID:  "dead-worker",
 		proxyID:   "live-proxy",
 		netName:   "artex-task-tdead",
-		scopeHash: scopeFingerprint(nil, nil),
+		scopeHash: scopeFingerprint(nil, nil, nil),
 	}
 
-	tc, err := b.ensureTask(context.Background(), "tdead", nil, nil)
+	tc, err := b.ensureTask(context.Background(), "tdead", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("ensureTask failed: %v", err)
 	}
@@ -561,5 +704,109 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 	}
 	if workerCreates.Load() != 1 {
 		t.Fatalf("expected 1 worker create call, got %d", workerCreates.Load())
+	}
+}
+
+// TestDockerBackendWorkerPythonBytecodeEnv pins the worker env that keeps Python
+// from loading a __pycache__ shipped in /workspace.
+func TestDockerBackendWorkerPythonBytecodeEnv(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "docker.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var workerEnv []string
+	var workerTmpfs map[string]string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodGet && p == "/networks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Name": "egress-net", "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}}}},
+				{"Name": "artex-task-tpy", "Driver": "bridge", "IPAM": map[string]any{"Config": []map[string]string{{"Subnet": "172.31.0.0/24", "Gateway": "172.31.0.1"}}}},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/artex-task-"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Internal": true,
+				"Driver":   "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "tpy"},
+			})
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": false, "Labels": map[string]string{}})
+		case r.Method == http.MethodPost && p == "/containers/create":
+			if strings.HasPrefix(r.URL.Query().Get("name"), "artex-worker-") {
+				var spec struct {
+					Env        []string
+					HostConfig struct{ Tmpfs map[string]string }
+				}
+				_ = json.NewDecoder(r.Body).Decode(&spec)
+				mu.Lock()
+				workerEnv = spec.Env
+				workerTmpfs = spec.HostConfig.Tmpfs
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]string{"Id": "worker-1"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "proxy-1"})
+		case r.Method == http.MethodDelete && strings.HasPrefix(p, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(p, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	ws := t.TempDir()
+	au := t.TempDir()
+	b := NewDockerBackend(DockerConfig{
+		SocketPath:        sock,
+		WorkspaceRoot:     ws,
+		HostWorkspaceRoot: ws,
+		AuditRoot:         au,
+		HostAuditRoot:     au,
+	})
+	if _, err := b.ensureTask(context.Background(), "tpy", nil, nil, nil); err != nil {
+		t.Fatalf("ensureTask failed: %v", err)
+	}
+
+	mu.Lock()
+	env := workerEnv
+	tmpfs := workerTmpfs
+	mu.Unlock()
+	for _, want := range []string{
+		"PYTHONPYCACHEPREFIX=/usr/local/lib/artex-pycache",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONNOUSERSITE=1",
+	} {
+		found := false
+		for _, kv := range env {
+			if kv == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("worker env missing %q: %v", want, env)
+		}
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PYTHONSAFEPATH=") {
+			t.Fatalf("worker env sets %q; sibling imports from /workspace would break", kv)
+		}
+	}
+	// py_compile on a workspace file writes under the prefix; the stdlib part must stay read-only.
+	for _, dir := range []string{"/workspace", "/tmp", "/home/exec"} {
+		if _, ok := tmpfs[WorkerPycachePrefix+dir]; !ok {
+			t.Fatalf("no writable pycache subtree for %s: %v", dir, tmpfs)
+		}
+	}
+	if _, ok := tmpfs[WorkerPycachePrefix]; ok {
+		t.Fatalf("pycache prefix root is writable, stdlib cache could be replaced: %v", tmpfs)
 	}
 }

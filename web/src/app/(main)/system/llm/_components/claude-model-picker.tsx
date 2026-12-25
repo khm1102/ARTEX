@@ -82,7 +82,7 @@ export function ClaudeModelPicker({ model, effort, onModelChange, onEffortChange
             variant="outline"
             role="combobox"
             aria-expanded={open}
-            className="h-auto justify-between py-2 text-left"
+            className="h-auto justify-between py-2 text-start"
           >
             <span className="grid min-w-0 gap-0.5">
               <span className="truncate font-medium text-sm">

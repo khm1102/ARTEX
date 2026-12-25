@@ -32,6 +32,11 @@
 #   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./skills/. artex:/app/skills
 services:
   artex:
+    # The base file already passes ARTEX_FRAME_ANCESTORS into the artex
+    # service, but the overlay is also used on its own in the desktop flow;
+    # forward it explicitly so the embedding allowlist is never silently lost.
+    environment:
+      ARTEX_FRAME_ANCESTORS: ${ARTEX_FRAME_ANCESTORS:-}
     # Overrides the base artex bind mounts by container path: these three named
     # volumes replace ./data, ./keys and ./skills. pgdata and everything else are
     # inherited from the base file unchanged.
@@ -51,9 +56,15 @@ services:
   # the Docker API, so pointing it at the same named volumes is enough: worker
   # containers then bind the volume's directory inside the Docker VM.
   artex-runner:
+    # The worker image carries memory-hungry tools (jadx, gdb, nuclei): 4 GiB per
+    # worker here instead of the 2 GiB default. Override in .env.
+    environment:
+      ARTEX_WORKER_MEMORY_MIB: ${ARTEX_WORKER_MEMORY_MIB:-4096}
     volumes:
       - tasks:/app/data/tasks
       - egress-audit:/app/data/egress-audit
+      # The runner shares the panel's skills volume read-only into every worker.
+      - skills:/app/skills:ro
 
 volumes:
   data:

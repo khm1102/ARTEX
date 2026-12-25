@@ -15,9 +15,14 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	root := t.TempDir()
 	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
 	labels := func(component string) map[string]string {
-		return map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component}
+		// A worker created by this runner carries the policy mode; one without
+		// it is replaced (see TestDockerReplacesWorkerCreatedWithAnotherPolicyMode).
+		return map[string]string{
+			LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component,
+			LabelLandlock: LandlockEnforce,
+		}
 	}
-	var proxyStarted, workerStarted atomic.Bool
+	var proxyStarted, workerStarted, oldProxyRemoved atomic.Bool
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /containers/json":
@@ -26,9 +31,14 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 				map[string]any{"Id": "old-worker", "Labels": labels(ComponentWorker), "State": "exited"},
 			})
 		case "GET /networks/artex-task-t1":
-			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": labels(ComponentWorker)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Driver": "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": labels(ComponentWorker)})
 		case "GET /networks/egress-net":
 			_, _ = w.Write([]byte("{}"))
+		case "GET /networks":
+			_, _ = w.Write([]byte(`[{"Name":"egress-net","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.18.0.0/16"}]}}]`))
+		case "DELETE /containers/old-proxy":
+			oldProxyRemoved.Store(true)
+			w.WriteHeader(http.StatusNoContent)
 		case "DELETE /containers/artex-egress-t1", "POST /networks/egress-net/connect":
 			w.WriteHeader(http.StatusNoContent)
 		case "POST /containers/create":
@@ -41,6 +51,8 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 		case "POST /containers/new-proxy/start":
 			proxyStarted.Store(true)
 			w.WriteHeader(http.StatusNoContent)
+		case "GET /containers/old-worker/json":
+			_, _ = w.Write([]byte(`{"HostConfig":{"ExtraHosts":[]}}`))
 		case "POST /containers/old-worker/start":
 			if !proxyStarted.Load() {
 				t.Error("worker started before the proxy was reconciled")
@@ -70,6 +82,10 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	t.Cleanup(transport.CloseIdleConnections)
 	if n, err := b.Recover(ctx); err != nil || n != 1 {
 		t.Fatalf("Recover = %d, %v, want 1 task", n, err)
+	}
+	// Recover does not know the proxy's scope or never-list: it removes it.
+	if !oldProxyRemoved.Load() {
+		t.Fatal("Recover kept the old proxy")
 	}
 	res, err := b.Exec(ctx, "t1", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000})
 	if err != nil || res.ExitCode != 0 {

@@ -44,7 +44,7 @@ func TestSandboxHTTPToolProxyRefusesTargetDNSError(t *testing.T) {
 	ctx := proxyDNSCtx(map[string][]string{"ok.allowed.example": {"203.0.113.10"}})
 
 	res := runHTTPSpec(t, ctx, map[string]any{"method": "GET", "url": "http://nxdomain.allowed.example/", "proxy": proxy.URL})
-	if !res.IsError || !strings.Contains(res.Flatten(), "egress denied") {
+	if !res.IsError || !strings.Contains(res.Flatten(), "TARGET_RESOLVE_FAILED") {
 		t.Fatalf("target with a failed lookup not refused: isError=%v text=%q", res.IsError, res.Flatten())
 	}
 	if n := proxyHits.Load(); n != 0 {
@@ -92,7 +92,8 @@ func TestSandboxHTTPTransportKeepAlivesOff(t *testing.T) {
 		{"operator proxy, gate on", gateOn, httpExec{URL: direct, Proxy: "127.0.0.1:8080"}},
 		{"recording proxy via the global proxy", context.Background(), httpExec{URL: direct, UseRecordingProxy: true}},
 	} {
-		tr := sandboxHTTPTransport(s.httpToolTransport(c.ctx, "probe", c.spec), func(context.Context) *sandbox.EgressPolicy { return policy })
+		base, _ := s.httpToolTransport(c.ctx, "probe", s.chooseHTTPToolProxy(c.spec))
+		tr := sandboxHTTPTransport(base, func(context.Context) *sandbox.EgressPolicy { return policy }, nil)
 		if tr == nil || tr.DialContext == nil {
 			t.Fatalf("%s: transport %+v, want one with the sandbox dialer", c.name, tr)
 		}
